@@ -1,0 +1,7 @@
+# {{ module_name }} Address Map Summary
+
+| Hierarchy | Instance | Type | StartAddr | EndAddr | ActualSize | WindowSize | Utilization | Source | Desc |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+{% for r in rows -%}
+| `{{ esc_md_code(r.hierarchy) }}` | `{{ esc_md_code(r.instance) }}` | `{{ esc_md_code(r.type) }}` | `{{ r.start_addr }}` | `{{ r.end_addr }}` | `{{ r.actual_size }}` | `{{ r.window_size }}` | {{ r.utilization }} | `{{ esc_md_code(r.source) }}` | {{ esc_md(r.desc) }} |
+{% endfor %}

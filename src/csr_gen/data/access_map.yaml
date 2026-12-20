@@ -1,0 +1,100 @@
+version: "1.0"
+
+# reset_policy: required(必填数值) | optional(数值或-) | forbidden(须-或空) | zero_only(须0或空补0)
+field_access:
+  RW:
+    desc: "软读写，硬只读（标准配置寄存器）"
+    reset_policy: required
+    props: { sw: rw, hw: r }
+  RW_NA:
+    desc: "软读写，硬不访问（纯软件 Scratchpad）"
+    reset_policy: required
+    props: { sw: rw, hw: na }
+  WO:
+    desc: "软只写，硬只读"
+    reset_policy: required
+    props: { sw: w, hw: r }
+  RO:
+    desc: "软只读，硬直连状态（纯组合输入，不生成 DFF）"
+    reset_policy: forbidden
+    props: { sw: r, hw: w }
+  RO_WE:
+    desc: "软只读，硬带写使能锁存（生成 DFF + we）"
+    reset_policy: optional
+    props: { sw: r, hw: w, we: true }
+  RO_CONST:
+    desc: "软只读硬件常量（如 VERSION / ID）"
+    reset_policy: required
+    props: { sw: r, hw: na }
+  RW_HW:
+    desc: "软硬双向可读写（带硬件写使能 we，默认硬件优先）"
+    reset_policy: required
+    props: { sw: rw, hw: rw, we: true, precedence: hw }
+
+  W1P:
+    desc: "写 1 产生单周期硬件脉冲"
+    reset_policy: zero_only
+    props: { sw: w, hw: r, singlepulse: true }
+  W1C:
+    desc: "软件写 1 清零，硬件通过 hwset 置位（避开 hw=w 无 we 每拍覆盖）"
+    reset_policy: required
+    props: { sw: rw, hw: r, onwrite: woclr, hwset: true, precedence: hw }
+  W0C:
+    desc: "软件写 0 清零，硬件通过 hwset 置位"
+    reset_policy: required
+    props: { sw: rw, hw: r, onwrite: wzc, hwset: true, precedence: hw }
+  W1S:
+    desc: "软件写 1 置位，硬件通过 hwclr 清零"
+    reset_policy: required
+    props: { sw: rw, hw: r, onwrite: woset, hwclr: true, precedence: hw }
+  RW_HWCLR:
+    desc: "软件正常读写，硬件可通过 hwclr 清零（如 VSYNC load_en）"
+    reset_policy: required
+    props: { sw: rw, hw: r, hwclr: true, precedence: hw }
+  RC:
+    desc: "软件读清零，硬件通过 hwset 置位"
+    reset_policy: required
+    props: { sw: r, hw: r, onread: rclr, hwset: true, precedence: hw }
+  RC_WE:
+    desc: "软件读清零，硬件通过 we 写入多 bit 值"
+    reset_policy: required
+    props: { sw: r, hw: rw, we: true, onread: rclr, precedence: hw }
+
+  CNT_INC:
+    desc: "递增计数器，软件可读写清零/预置"
+    reset_policy: required
+    props: { sw: rw, hw: na, counter: true }
+  CNT_RO:
+    desc: "递增计数器，软件只读"
+    reset_policy: required
+    props: { sw: r, hw: na, counter: true }
+  CNT_INC_RC:
+    desc: "递增计数器，软件读后清零"
+    reset_policy: required
+    props: { sw: r, hw: na, counter: true, onread: rclr }
+  CNT_INC_W1C:
+    desc: "递增计数器，软件写 1 清零"
+    reset_policy: required
+    props: { sw: rw, hw: na, counter: true, onwrite: woclr }
+  CNT_UPDN:
+    desc: "双向加减计数器（自动暴露 1-bit incr 与 decr 端口）"
+    reset_policy: required
+    props: { sw: rw, hw: r, counter: true, incrwidth: 1, decrwidth: 1 }
+
+intr_edge:
+  POS:       { intr_mod: "posedge intr",   sticky: true }
+  NEG:       { intr_mod: "negedge intr",   sticky: true }
+  BOTH:      { intr_mod: "bothedge intr",  sticky: true }
+  LEVEL:     { intr_mod: "intr",           sticky: true }
+  NONSTICKY: { intr_mod: "nonsticky intr", sticky: false }
+
+mem_access:
+  RW: { sw: rw }
+  RO: { sw: r }
+  WO: { sw: w }
+
+kind_aliases:
+  INTR2:       "INTR(raw,en)"
+  INTR3:       "INTR(raw,en,force)"
+  INTR4:       "INTR(raw,en,stat,force)"
+  EXT_REGFILE: "REGFILE(external)"

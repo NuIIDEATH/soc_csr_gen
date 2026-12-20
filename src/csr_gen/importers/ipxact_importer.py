@@ -1,0 +1,197 @@
+from __future__ import annotations
+
+import hashlib
+import re
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+from peakrdl_ipxact import IPXACTImporter
+from systemrdl import RDLCompiler
+
+from ..diagnostics import DiagnosticBag, SourceLoc
+
+_XSI_NS = "http://www.w3.org/2001/XMLSchema-instance"
+
+
+def _local_tag(tag: str) -> str:
+    if "}" in tag:
+        return tag.split("}", 1)[1]
+    return tag
+
+
+def _ns_prefix(tag: str) -> str:
+    if tag.startswith("{") and "}" in tag:
+        return tag.split("}", 1)[0] + "}"
+    return ""
+
+
+def _find_child_text(elem: ET.Element, name: str) -> str | None:
+    for ch in elem:
+        if _local_tag(ch.tag) == name and ch.text:
+            return ch.text.strip()
+    return None
+
+
+def _set_child_text(elem: ET.Element, name: str, value: str, *, before_tag: str | None = None) -> None:
+    for ch in elem:
+        if _local_tag(ch.tag) == name:
+            ch.text = value
+            return
+    ns = _ns_prefix(elem.tag)
+    new_el = ET.Element(f"{ns}{name}")
+    new_el.text = value
+    if before_tag:
+        for idx, ch in enumerate(elem):
+            if _local_tag(ch.tag) == before_tag:
+                elem.insert(idx, new_el)
+                return
+    elem.insert(0, new_el)
+
+
+def _sanitize_ident(raw: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_]", "_", raw)
+    if not cleaned or cleaned[0].isdigit():
+        cleaned = f"ipxact_{cleaned}"
+    return cleaned
+
+
+def prepare_ipxact_xml(
+    xml_path: str | Path,
+    *,
+    top_name: str | None,
+    cache_dir: str | Path,
+    loc: SourceLoc,
+    import_chain: list[SourceLoc],
+    bag: DiagnosticBag,
+) -> tuple[Path, str] | None:
+    """Sanitize IP-XACT XML to prevent memoryMap name collisions.
+
+    Supports both IEEE 1685-2009 (spirit) and IEEE 1685-2014 (ipxact).
+    Returns (cleaned_xml_path, unique_rdl_type_name) or None on error.
+    """
+    src = Path(xml_path).resolve()
+    try:
+        raw_bytes = src.read_bytes()
+        root = ET.fromstring(raw_bytes)
+    except ET.ParseError as exc:
+        bag.error(
+            "E502_IMPORT_FAILED",
+            SourceLoc(file=str(src), row=exc.position[0], col=str(exc.position[1])),
+            f"IP-XACT XML 解析失败: {exc}",
+            import_chain=import_chain,
+        )
+        return None
+    except OSError as exc:
+        bag.error("E405_SOURCE_NOT_FOUND", loc, f"无法读取 IP-XACT 文件: {exc}", import_chain=import_chain)
+        return None
+
+    # Register detected namespace prefixes cleanly (including xsi)
+    ET.register_namespace("xsi", _XSI_NS)
+    ns_uri = ""
+    if root.tag.startswith("{") and "}" in root.tag:
+        ns_uri = root.tag[1:].split("}", 1)[0]
+    if "spirit" in ns_uri:
+        ET.register_namespace("spirit", ns_uri)
+    elif "ipxact" in ns_uri or ns_uri:
+        ET.register_namespace("ipxact", ns_uri)
+
+    # Locate memoryMaps
+    mem_maps = [el for el in root.iter() if _local_tag(el.tag) == "memoryMap"]
+    if not mem_maps:
+        bag.error(
+            "E502_IMPORT_FAILED",
+            SourceLoc(file=str(src), row=1),
+            "IP-XACT XML 中未找到任何 <memoryMap> 元素。",
+            import_chain=import_chain,
+        )
+        return None
+
+    candidates: list[tuple[ET.Element, str]] = []
+    for mm in mem_maps:
+        nm = _find_child_text(mm, "name") or ""
+        candidates.append((mm, nm))
+
+    target_mm: ET.Element | None = None
+    if top_name:
+        for mm, nm in candidates:
+            if nm == top_name:
+                target_mm = mm
+                break
+        if target_mm is None:
+            names_str = ", ".join(nm for _, nm in candidates)
+            bag.error(
+                "E502_IMPORT_FAILED",
+                loc,
+                f"IP-XACT '{src.name}' 中未找到指定的 memoryMap '{top_name}'。",
+                raw_value=top_name,
+                hint=f"可选 memoryMap: {names_str}。",
+                import_chain=import_chain,
+            )
+            return None
+    else:
+        if len(candidates) > 1:
+            names_str = ", ".join(nm for _, nm in candidates)
+            bag.error(
+                "E502_IMPORT_FAILED",
+                loc,
+                f"IP-XACT '{src.name}' 包含多个 memoryMap ({names_str})，请在 TopName 列显式指定。",
+                hint=f"可选 memoryMap: {names_str}。",
+                import_chain=import_chain,
+            )
+            return None
+        target_mm, _ = candidates[0]
+
+    # Build unique collision-free valid RDL identifier
+    digest = hashlib.sha256(raw_bytes + str(src).encode("utf-8") + (top_name or "").encode("utf-8")).hexdigest()[:6]
+    raw_unique = f"{top_name}_{digest}" if top_name else f"ipxact_{src.stem}_{digest}"
+    unique_name = _sanitize_ident(raw_unique)
+
+    _set_child_text(target_mm, "name", unique_name)
+    # peakrdl-ipxact names the top addrmap `<component_name>__<memoryMap_name>`
+    _set_child_text(root, "name", unique_name, before_tag="version")
+    rdl_type_name = f"{unique_name}__{unique_name}"
+
+    # Ensure only target memoryMap remains in memoryMaps container to avoid name collisions
+    for parent in root.iter():
+        if _local_tag(parent.tag) == "memoryMaps":
+            to_remove = [ch for ch in parent if _local_tag(ch.tag) == "memoryMap" and ch is not target_mm]
+            for ch in to_remove:
+                parent.remove(ch)
+
+    cdir = Path(cache_dir) / "ipxact"
+    cdir.mkdir(parents=True, exist_ok=True)
+    cleaned_path = cdir / f"{unique_name}.xml"
+    tree = ET.ElementTree(root)
+    tree.write(cleaned_path, encoding="utf-8", xml_declaration=True)
+    return cleaned_path, rdl_type_name
+
+
+def import_ipxact_into_compiler(
+    rdlc: RDLCompiler,
+    cleaned_xml_path: Path,
+    *,
+    expected_type_name: str | None = None,
+    loc: SourceLoc,
+    import_chain: list[SourceLoc],
+    bag: DiagnosticBag,
+) -> bool:
+    try:
+        importer = IPXACTImporter(rdlc)
+        importer.import_file(str(cleaned_xml_path))
+        if expected_type_name and expected_type_name not in rdlc.root.comp_defs:
+            bag.error(
+                "E502_IMPORT_FAILED",
+                loc,
+                f"peakrdl-ipxact 导入后未在编译器中注册预期类型 '{expected_type_name}'。",
+                import_chain=import_chain,
+            )
+            return False
+        return True
+    except Exception as exc:
+        bag.error(
+            "E502_IMPORT_FAILED",
+            loc,
+            f"peakrdl-ipxact 导入失败 ({cleaned_xml_path.name}): {exc}",
+            import_chain=import_chain,
+        )
+        return False

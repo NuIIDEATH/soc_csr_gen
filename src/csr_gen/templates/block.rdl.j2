@@ -1,0 +1,27 @@
+{% for inc_loc, inc_path in block.includes -%}
+{{ src_marker(inc_loc, 'INCLUDE') }}
+`include "{{ esc_inc(inc_path) }}"
+{% endfor %}
+{{ src_marker(block.loc, 'addrmap ' ~ block.name) }}
+addrmap {{ block.name }} {
+    name = "{{ esc(block.name) }}";
+{% if block.desc %}
+    desc = "{{ esc(block.desc) }}";
+{% endif %}
+    default regwidth = {{ block.regwidth }};
+    default accesswidth = {{ block.regwidth }};
+{% if block.parity %}
+    default paritycheck = true;
+{% endif %}
+{% if block.reset_name %}
+
+    signal {
+        {{ rst_sync }};
+        {{ rst_active }};
+        cpuif_reset;
+        field_reset;
+    } {{ block.reset_name }};
+{% endif %}
+
+{{ body }}
+};

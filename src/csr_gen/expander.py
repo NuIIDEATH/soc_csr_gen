@@ -1,0 +1,711 @@
+from __future__ import annotations
+
+import difflib
+import re
+from typing import Any
+
+from .config import AccessMapConfig
+from .diagnostics import DiagnosticBag, SourceLoc
+from .models import (
+    BindNode,
+    BlockIR,
+    EnumItem,
+    EnumNode,
+    FieldNode,
+    IntrGroupNode,
+    MemNode,
+    RegFileNode,
+    RegNode,
+    RsvdNode,
+    ScopeItem,
+    SignalNode,
+)
+from .syntax import parse_inline_enum
+
+VALID_INTR_COMPONENTS = frozenset({"raw", "en", "mask", "stat", "force", "clr", "halten", "haltmask"})
+DEFAULT_INTR_SUFFIX: dict[str, str] = {
+    "raw": "_RAW",
+    "en": "_EN",
+    "mask": "_MASK",
+    "stat": "_STAT",
+    "force": "_FORCE",
+    "clr": "_CLR",
+    "halten": "_HALT_EN",
+    "haltmask": "_HALT_MASK",
+}
+
+REG_PROP_WHITELIST = frozenset(
+    {
+        "regwidth",
+        "accesswidth",
+        "shared",
+        "errextbus",
+        "alignment",
+        "buffer_writes",
+        "buffer_reads",
+        "wbuffer_trigger",
+        "rbuffer_trigger",
+    }
+)
+
+_RAW_ONLY_INTR_PROPS = frozenset({"precedence", "sticky", "nonsticky"})
+_STORAGE_ONLY_PROPS = frozenset({"resetsignal", "paritycheck", "hwclr", "hwset", "we", "wel", "singlepulse"})
+
+
+def _next_pow2(n: int) -> int:
+    if n <= 1:
+        return 1
+    return 1 << (n - 1).bit_length()
+
+
+def _strip_prefix(key: str, allowed_prefixes: tuple[str, ...]) -> str:
+    for p in allowed_prefixes:
+        if key.startswith(p):
+            return key[len(p) :]
+    return key
+
+
+def _route_props(
+    raw_props: dict[str, str | bool],
+    raw_unset: set[str],
+    reg: RegNode,
+    field: FieldNode | None,
+) -> None:
+    """Route properties with explicit prefixes (reg:/field:/mem:/rf:) or reg whitelist."""
+    for k, v in raw_props.items():
+        if k.startswith("reg:"):
+            rk = k[4:]
+            reg.rdl_props[rk] = v
+            reg.unset_props.discard(rk)
+        elif k.startswith("field:"):
+            fk = k[6:]
+            if field is not None:
+                field.rdl_props[fk] = v
+                field.unset_props.discard(fk)
+        elif k.startswith(("mem:", "rf:")):
+            rk = _strip_prefix(k, ("mem:", "rf:"))
+            reg.rdl_props[rk] = v
+            reg.unset_props.discard(rk)
+        elif k in REG_PROP_WHITELIST:
+            reg.rdl_props[k] = v
+            reg.unset_props.discard(k)
+        else:
+            if field is not None:
+                field.rdl_props[k] = v
+                field.unset_props.discard(k)
+            else:
+                reg.rdl_props[k] = v
+                reg.unset_props.discard(k)
+
+    for k in raw_unset:
+        if k.startswith("reg:"):
+            rk = k[4:]
+            reg.rdl_props.pop(rk, None)
+            reg.unset_props.add(rk)
+        elif k.startswith("field:"):
+            fk = k[6:]
+            if field is not None:
+                field.rdl_props.pop(fk, None)
+                field.unset_props.add(fk)
+        elif k.startswith(("mem:", "rf:")):
+            rk = _strip_prefix(k, ("mem:", "rf:"))
+            reg.rdl_props.pop(rk, None)
+            reg.unset_props.add(rk)
+        elif k in REG_PROP_WHITELIST:
+            reg.rdl_props.pop(k, None)
+            reg.unset_props.add(k)
+        else:
+            if field is not None:
+                field.rdl_props.pop(k, None)
+                field.unset_props.add(k)
+            else:
+                reg.rdl_props.pop(k, None)
+                reg.unset_props.add(k)
+
+
+def _expand_intr(
+    ig: IntrGroupNode,
+    default_regwidth: int,
+    cfg: AccessMapConfig,
+    bag: DiagnosticBag,
+    stat_hints: list[str],
+) -> tuple[list[RegNode], list[BindNode]]:
+    comps = ig.components
+    err = False
+    if not comps:
+        bag.error("E104_INTR_INVALID", ig.loc, f"INTR '{ig.name}' 组件列表不能为空。")
+        return [], []
+    if len(set(comps)) != len(comps):
+        bag.error("E104_INTR_INVALID", ig.loc, f"INTR '{ig.name}' 存在重复组件: {comps}。")
+        err = True
+    bad = [c for c in comps if c not in VALID_INTR_COMPONENTS]
+    if bad:
+        bag.error(
+            "E104_INTR_INVALID",
+            ig.loc,
+            f"INTR '{ig.name}' 包含非法组件: {', '.join(bad)}。",
+            hint=f"合法组件: {', '.join(sorted(VALID_INTR_COMPONENTS))}。",
+        )
+        err = True
+    if "raw" not in comps:
+        bag.error("E104_INTR_INVALID", ig.loc, f"INTR '{ig.name}' 必须包含 'raw' 组件。")
+        err = True
+    if "en" in comps and "mask" in comps:
+        bag.error("E104_INTR_INVALID", ig.loc, f"INTR '{ig.name}' 中 'en' 与 'mask' 互斥，不能同时使用。")
+        err = True
+
+    active_events = [ev for ev in ig.events if not ev.is_reserved]
+    if not active_events:
+        bag.error("E104_INTR_INVALID", ig.loc, f"INTR '{ig.name}' 至少需要 1 个有效中断事件字段。")
+        err = True
+
+    if ig.suffix_list is not None:
+        if len(ig.suffix_list) != len(comps):
+            bag.error(
+                "E104_INTR_INVALID",
+                ig.cell_locs.get("props", ig.loc),
+                f"INTR '{ig.name}' 的 suffix 数量 ({len(ig.suffix_list)}) 与组件数量 ({len(comps)}) 不匹配。",
+            )
+            err = True
+            suffixes = [DEFAULT_INTR_SUFFIX[c] for c in comps if c in DEFAULT_INTR_SUFFIX]
+        else:
+            suffixes = [s if s.startswith("_") else f"_{s}" for s in ig.suffix_list]
+    else:
+        suffixes = [DEFAULT_INTR_SUFFIX[c] for c in comps if c in DEFAULT_INTR_SUFFIX]
+
+    has_clr = "clr" in comps
+    has_force = "force" in comps
+
+    # Validate events (1-bit + valid edge + NONSTICKY vs force/clr)
+    for ev in active_events:
+        if ev.msb != ev.lsb:
+            bag.error(
+                "E104_INTR_INVALID",
+                ev.cell_locs.get("bits", ev.loc),
+                f"INTR '{ig.name}' 事件 '{ev.name}' 必须是 1-bit，当前为 [{ev.msb}:{ev.lsb}]。",
+                hint="将 Bits 改为单比特，例如 [0] 或 0。",
+            )
+        edge = ev.access.upper() or "POS"
+        if edge not in cfg.intr_edge:
+            matches = difflib.get_close_matches(edge, list(cfg.intr_edge.keys()), n=2, cutoff=0.4)
+            hint = f"合法边沿: {', '.join(cfg.intr_edge.keys())}。" + (f" 是否指 {', '.join(matches)}？" if matches else "")
+            bag.error(
+                "E104_INTR_INVALID",
+                ev.cell_locs.get("access", ev.loc),
+                f"INTR '{ig.name}' 事件 '{ev.name}' 的边沿类型 '{edge}' 非法。",
+                raw_value=ev.access,
+                hint=hint,
+            )
+        elif not cfg.intr_edge[edge].sticky and (has_force or has_clr):
+            bag.error(
+                "E104_INTR_INVALID",
+                ev.cell_locs.get("access", ev.loc),
+                f"INTR '{ig.name}' 事件 '{ev.name}' 为 NONSTICKY，不能与 force/clr 组件同时使用。",
+                raw_value=ev.access,
+                hint="请移除 force/clr 组件，或将事件边沿改为 POS/NEG/BOTH/LEVEL。",
+            )
+            err = True
+
+    if err:
+        return [], []
+
+    # Extract explicit group-level regwidth / accesswidth from ig.rdl_props if present
+    explicit_rw: int | None = None
+    explicit_aw: int | None = None
+    for rw_key in ("reg:regwidth", "regwidth"):
+        if rw_key in ig.rdl_props:
+            val = ig.rdl_props[rw_key]
+            if isinstance(val, bool):
+                bag.error("E012_BAD_SYNTAX", ig.cell_locs.get("props", ig.loc), f"INTR '{ig.name}' 的 regwidth 必须是整数。", raw_value=str(val))
+            else:
+                try:
+                    explicit_rw = int(str(val), 0)
+                except ValueError:
+                    bag.error("E012_BAD_SYNTAX", ig.cell_locs.get("props", ig.loc), f"INTR '{ig.name}' 的 regwidth '{val}' 不是合法整数。", raw_value=str(val))
+    for aw_key in ("reg:accesswidth", "accesswidth"):
+        if aw_key in ig.rdl_props:
+            val = ig.rdl_props[aw_key]
+            if isinstance(val, bool):
+                bag.error("E012_BAD_SYNTAX", ig.cell_locs.get("props", ig.loc), f"INTR '{ig.name}' 的 accesswidth 必须是整数。", raw_value=str(val))
+            else:
+                try:
+                    explicit_aw = int(str(val), 0)
+                except ValueError:
+                    bag.error("E012_BAD_SYNTAX", ig.cell_locs.get("props", ig.loc), f"INTR '{ig.name}' 的 accesswidth '{val}' 不是合法整数。", raw_value=str(val))
+
+    max_msb = max((ev.msb for ev in ig.events), default=0)
+    inferred_wide = False
+    if explicit_rw is not None and explicit_rw >= 8:
+        eff_reg_bits = explicit_rw
+    elif max_msb >= default_regwidth:
+        eff_reg_bits = max(64, _next_pow2(max_msb + 1))
+        inferred_wide = True
+    else:
+        eff_reg_bits = default_regwidth
+    eff_reg_bytes = eff_reg_bits // 8
+    stride = ig.stride if ig.stride is not None else eff_reg_bytes
+
+    if inferred_wide:
+        bag.warn(
+            "W101_WIDE_REG_INFERRED",
+            ig.loc,
+            f"INTR '{ig.name}' 事件最高位 ({max_msb}) 达到或超过默认 regwidth ({default_regwidth})，已自动推导 regwidth={eff_reg_bits}; accesswidth={default_regwidth}。",
+            hint="如需跨拍原子读写，请按需配置宽寄存器同步策略。",
+        )
+
+    if ig.stride is not None and ig.stride < eff_reg_bytes:
+        bag.error(
+            "E202_STRIDE_TOO_SMALL",
+            ig.cell_locs.get("props", ig.loc),
+            f"INTR '{ig.name}' 自定义 stride (0x{ig.stride:X}) 小于单寄存器字节大小 (0x{eff_reg_bytes:X})。",
+            hint=f"请将 stride 调整为 >= 0x{eff_reg_bytes:X}。",
+        )
+
+    raw_idx = comps.index("raw")
+    raw_reg_name = f"{ig.name}{suffixes[raw_idx]}"
+
+    regs: list[RegNode] = []
+    binds: list[BindNode] = []
+
+    for idx, comp in enumerate(comps):
+        reg_name = f"{ig.name}{suffixes[idx]}"
+        off = (ig.offset + idx * stride) if ig.offset is not None else None
+        rel = ig.rel_offset if (idx == 0 and ig.offset is None) else None
+        if ig.offset is None and idx > 0 and stride > eff_reg_bytes:
+            rel = stride - eff_reg_bytes
+
+        reg = RegNode(
+            loc=ig.loc,
+            cell_locs=dict(ig.cell_locs),
+            name=reg_name,
+            offset=off,
+            rel_offset=rel,
+            regwidth=explicit_rw if explicit_rw is not None else (eff_reg_bits if eff_reg_bits > default_regwidth else None),
+            accesswidth=explicit_aw if explicit_aw is not None else (default_regwidth if eff_reg_bits > default_regwidth else None),
+            raw_props=dict(ig.rdl_props),
+            raw_unset=set(ig.unset_props),
+            desc=f"{ig.desc} ({comp})" if ig.desc else f"{ig.name} {comp} register",
+        )
+        if reg.raw_props or reg.raw_unset:
+            _route_props(reg.raw_props, reg.raw_unset, reg, None)
+        # Pop reg-level resetsignal (if written on fieldless INTR first row) to push down to storage fields
+        group_rst_sig = reg.rdl_props.pop("resetsignal", None)
+
+        for ev in ig.events:
+            if ev.is_reserved:
+                # Keep reserved bits on raw reg so Pass 1 catches E102 bit overlap
+                if comp == "raw":
+                    reg.fields.append(ev.model_copy(deep=True))
+                continue
+
+            edge_key = ev.access.upper() or "POS"
+            edge_spec = cfg.intr_edge.get(edge_key)
+            intr_mod = edge_spec.intr_mod if edge_spec else "posedge intr"
+            is_sticky = edge_spec.sticky if edge_spec else True
+
+            props: dict[str, str | bool] = {}
+            reset_val: int | None = 0
+            if comp == "raw":
+                if not is_sticky:
+                    props = {"sw": "r", "hw": "w"}
+                    reset_val = None
+                elif has_clr:
+                    props = {"sw": "r", "hw": "w", "precedence": "hw"}
+                    reset_val = 0
+                else:
+                    props = {"sw": "rw", "hw": "w", "onwrite": "woclr", "precedence": "hw"}
+                    reset_val = 0
+            elif comp == "en":
+                props = {"sw": "rw", "hw": "r"}
+                reset_val = ev.reset_val if ev.reset_val is not None else 0
+                binds.append(BindNode(loc=ev.loc, expr=f"{raw_reg_name}.{ev.name}->enable = {reg_name}.{ev.name};"))
+            elif comp == "mask":
+                props = {"sw": "rw", "hw": "r"}
+                reset_val = ev.reset_val if ev.reset_val is not None else 1
+                binds.append(BindNode(loc=ev.loc, expr=f"{raw_reg_name}.{ev.name}->mask = {reg_name}.{ev.name};"))
+            elif comp == "force":
+                props = {"sw": "w", "hw": "r", "singlepulse": True}
+                reset_val = 0
+                binds.append(BindNode(loc=ev.loc, expr=f"{raw_reg_name}.{ev.name}->hwset = {reg_name}.{ev.name};"))
+            elif comp == "clr":
+                props = {"sw": "w", "hw": "r", "singlepulse": True}
+                reset_val = 0
+                binds.append(BindNode(loc=ev.loc, expr=f"{raw_reg_name}.{ev.name}->hwclr = {reg_name}.{ev.name};"))
+            elif comp == "halten":
+                props = {"sw": "rw", "hw": "r"}
+                reset_val = ev.reset_val if ev.reset_val is not None else 0
+                binds.append(
+                    BindNode(loc=ev.loc, expr=f"{raw_reg_name}.{ev.name}->haltenable = {reg_name}.{ev.name};")
+                )
+            elif comp == "haltmask":
+                props = {"sw": "rw", "hw": "r"}
+                reset_val = ev.reset_val if ev.reset_val is not None else 1
+                binds.append(
+                    BindNode(loc=ev.loc, expr=f"{raw_reg_name}.{ev.name}->haltmask = {reg_name}.{ev.name};")
+                )
+            elif comp == "stat":
+                props = {"sw": "r", "hw": "w"}
+                reset_val = None
+
+            # Filter event-level raw_props by component
+            is_non_storage = (comp == "stat") or (comp == "raw" and not is_sticky)
+            filtered_props: dict[str, str | bool] = {}
+            if isinstance(group_rst_sig, str) and group_rst_sig and not is_non_storage:
+                filtered_props["resetsignal"] = group_rst_sig
+            for pk, pv in ev.raw_props.items():
+                bare = _strip_prefix(pk, ("field:", "reg:"))
+                if bare in _RAW_ONLY_INTR_PROPS and comp != "raw":
+                    continue
+                if bare in _STORAGE_ONLY_PROPS and is_non_storage:
+                    continue
+                filtered_props[pk] = pv
+
+            fn = FieldNode(
+                loc=ev.loc,
+                cell_locs=dict(ev.cell_locs),
+                name=ev.name,
+                msb=ev.msb,
+                lsb=ev.lsb,
+                access=ev.access,
+                reset_raw=None if reset_val is None else str(reset_val),
+                reset_val=reset_val,
+                rdl_props=props,
+                intr_mod=intr_mod if comp == "raw" else None,
+                desc=ev.desc,
+                origin="intr",
+            )
+            if filtered_props or ev.raw_unset:
+                _route_props(filtered_props, ev.raw_unset, reg, fn)
+            reg.fields.append(fn)
+
+        if comp == "stat":
+            en_or_mask = "en" if "en" in comps else ("mask" if "mask" in comps else None)
+            for ev in active_events:
+                if en_or_mask == "en":
+                    em_name = f"{ig.name}{suffixes[comps.index('en')]}"
+                    stat_hints.append(
+                        f"assign hwif_in.{reg_name}.{ev.name}.next = hwif_out.{raw_reg_name}.{ev.name}.value & hwif_out.{em_name}.{ev.name}.value;"
+                    )
+                elif en_or_mask == "mask":
+                    em_name = f"{ig.name}{suffixes[comps.index('mask')]}"
+                    stat_hints.append(
+                        f"assign hwif_in.{reg_name}.{ev.name}.next = hwif_out.{raw_reg_name}.{ev.name}.value & ~hwif_out.{em_name}.{ev.name}.value;"
+                    )
+                else:
+                    stat_hints.append(
+                        f"assign hwif_in.{reg_name}.{ev.name}.next = hwif_out.{raw_reg_name}.{ev.name}.value;"
+                    )
+
+        regs.append(reg)
+
+    return regs, binds
+
+
+def _collect_local_symbols(items: list[ScopeItem]) -> set[str]:
+    names: set[str] = set()
+    for it in items:
+        if isinstance(it, IntrGroupNode):
+            names.add(it.name)
+            if it.suffix_list and len(it.suffix_list) == len(it.components):
+                sufs = [s if s.startswith("_") else f"_{s}" for s in it.suffix_list]
+            else:
+                sufs = [DEFAULT_INTR_SUFFIX[c] for c in it.components if c in DEFAULT_INTR_SUFFIX]
+            for suf in sufs:
+                names.add(f"{it.name}{suf}")
+        elif isinstance(it, (SignalNode, RegNode, RegFileNode, MemNode)):
+            names.add(it.name)
+    return names
+
+
+def _lift_resetsignals(reg: RegNode, route_dynamic_bind: Any) -> None:
+    for fn in reg.fields:
+        if fn.is_reserved:
+            continue
+        rst_sig = fn.rdl_props.get("resetsignal")
+        if isinstance(rst_sig, str) and rst_sig:
+            fn.rdl_props.pop("resetsignal", None)
+            fn.lifted_resetsignal = rst_sig
+            route_dynamic_bind(
+                rst_sig,
+                f"{reg.name}.{fn.name}->resetsignal",
+                rst_sig,
+                fn.cell_locs.get("props", fn.loc),
+            )
+
+
+def _expand_scope(
+    items: list[ScopeItem],
+    default_regwidth: int,
+    cfg: AccessMapConfig,
+    bag: DiagnosticBag,
+    stat_hints: list[str],
+    *,
+    is_root: bool = True,
+    parent_symbols: set[str] | None = None,
+) -> tuple[list[ScopeItem], list[tuple[str, str, str, SourceLoc]]]:
+    """Expand a scope and return (expanded_items, lifted_binds[(target_base, rel_lhs, rhs, loc)])."""
+    out: list[ScopeItem] = []
+    trailing_binds: list[BindNode] = []
+    lifted_to_parent: list[tuple[str, str, str, SourceLoc]] = []
+
+    local_syms = _collect_local_symbols(items)
+    all_parent_syms = set(parent_symbols or set())
+
+    def route_dynamic_bind(target_sym: str, lhs: str, rhs: str, loc: SourceLoc) -> None:
+        base_sym = re.sub(r"\[.*$", "", target_sym.split(".", 1)[0]).strip()
+        if base_sym in local_syms or is_root:
+            trailing_binds.append(BindNode(loc=loc, expr=f"{lhs} = {rhs};"))
+        elif base_sym in all_parent_syms:
+            lifted_to_parent.append((base_sym, lhs, rhs, loc))
+        else:
+            trailing_binds.append(BindNode(loc=loc, expr=f"{lhs} = {rhs};"))
+
+    for item in items:
+        if isinstance(item, RegFileNode):
+            # Strip rf:/reg: prefixes on RegFileNode
+            if item.rdl_props:
+                item.rdl_props = {_strip_prefix(k, ("rf:", "reg:")): v for k, v in item.rdl_props.items()}
+            sub_items, sub_lifted = _expand_scope(
+                item.children,
+                default_regwidth,
+                cfg,
+                bag,
+                stat_hints,
+                is_root=False,
+                parent_symbols=all_parent_syms | local_syms,
+            )
+            item.children = sub_items
+            for target_base, sub_lhs, sub_rhs, sub_loc in sub_lifted:
+                route_dynamic_bind(target_base, f"{item.name}.{sub_lhs}", sub_rhs, sub_loc)
+            out.append(item)
+
+        elif isinstance(item, MemNode):
+            if item.rdl_props:
+                item.rdl_props = {_strip_prefix(k, ("mem:", "reg:")): v for k, v in item.rdl_props.items()}
+            out.append(item)
+
+        elif isinstance(item, IntrGroupNode):
+            regs, binds = _expand_intr(item, default_regwidth, cfg, bag, stat_hints)
+            for expanded_reg in regs:
+                _lift_resetsignals(expanded_reg, route_dynamic_bind)
+            out.extend(regs)
+            trailing_binds.extend(binds)
+
+        elif isinstance(item, RsvdNode):
+            word_bytes = default_regwidth // 8
+            if item.mode in ("razwi", "blackbox"):
+                if item.size_bytes <= 0 or item.size_bytes % word_bytes != 0:
+                    bag.error(
+                        "E205_RSVD_SIZE_INVALID",
+                        item.cell_locs.get("bits", item.loc),
+                        f"RSVD({item.mode}) '{item.name}' 大小 ({item.size_bytes}B) 不能整除 regwidth/8 ({word_bytes}B)。",
+                        hint=f"请将大小调整为 {word_bytes} 字节的整数倍。",
+                    )
+                    out.append(item)
+                elif item.mode == "razwi":
+                    n_words = item.size_bytes // word_bytes
+                    reg = RegNode(
+                        loc=item.loc,
+                        cell_locs=dict(item.cell_locs),
+                        name=item.name,
+                        offset=item.offset,
+                        rel_offset=item.rel_offset,
+                        array_dims=[n_words] if n_words > 1 else [],
+                        stride=word_bytes if n_words > 1 else None,
+                        desc=item.desc or "RAZ/WI reserved space",
+                        fields=[
+                            FieldNode(
+                                loc=item.loc,
+                                name="rsvd_razwi",
+                                msb=default_regwidth - 1,
+                                lsb=0,
+                                access="RAZWI",
+                                reset_raw="0",
+                                reset_val=0,
+                                origin="razwi",
+                                rdl_props={"sw": "rw", "hw": "na", "onwrite": "wclr"},
+                            )
+                        ],
+                    )
+                    out.append(reg)
+                else:  # blackbox
+                    n_words = item.size_bytes // word_bytes
+                    mem = MemNode(
+                        loc=item.loc,
+                        cell_locs=dict(item.cell_locs),
+                        name=item.name,
+                        entries=n_words,
+                        memwidth=default_regwidth,
+                        sw_access="rw",
+                        offset=item.offset,
+                        rel_offset=item.rel_offset,
+                        desc=item.desc or "Blackbox reserved space",
+                    )
+                    out.append(mem)
+            else:
+                out.append(item)
+
+        elif isinstance(item, RegNode):
+            # Route reg-level raw_props first
+            if item.raw_props or item.raw_unset:
+                _route_props(item.raw_props, item.raw_unset, item, None)
+            # If fieldless first row had `resetsignal`, push down to fields
+            reg_rst_sig = item.rdl_props.pop("resetsignal", None)
+            if isinstance(reg_rst_sig, str) and reg_rst_sig:
+                for fn in item.fields:
+                    if not fn.is_reserved and "resetsignal" not in fn.raw_props and "resetsignal" not in fn.raw_unset:
+                        fn.rdl_props.setdefault("resetsignal", reg_rst_sig)
+
+            # Apply Shadow props (keep buffer_writes/buffer_reads on reg; lift triggers to BindNode)
+            if item.shadow is not None:
+                if item.shadow.write_buf:
+                    item.rdl_props.setdefault("buffer_writes", True)
+                if item.shadow.read_buf:
+                    item.rdl_props.setdefault("buffer_reads", True)
+
+            # Expand inline enums & merge field properties
+            new_enums: list[EnumNode] = []
+            for fn in item.fields:
+                if fn.is_reserved:
+                    continue
+                if fn.enum_ref and ":" in fn.enum_ref:
+                    enum_name = f"{item.name}_{fn.name}_e"
+                    try:
+                        parsed_items = parse_inline_enum(fn.enum_ref)
+                        en = EnumNode(
+                            loc=fn.cell_locs.get("enum", fn.loc),
+                            name=enum_name,
+                            items=[
+                                EnumItem(
+                                    loc=fn.cell_locs.get("enum", fn.loc),
+                                    name=ename,
+                                    value=eval_,
+                                    desc=edesc,
+                                )
+                                for eval_, ename, edesc in parsed_items
+                            ],
+                        )
+                        new_enums.append(en)
+                        fn.enum_ref = enum_name
+                    except ValueError as exc:
+                        bag.error(
+                            "E012_BAD_SYNTAX",
+                            fn.cell_locs.get("enum", fn.loc),
+                            str(exc),
+                            raw_value=fn.enum_ref,
+                        )
+                        fn.enum_ref = None
+
+                # Apply access_map props (lowest priority)
+                acc_spec = cfg.field_access.get(fn.access.upper())
+                if acc_spec is not None:
+                    merged: dict[str, str | bool] = {}
+                    for pk, pv in acc_spec.props.items():
+                        merged[pk] = pv if isinstance(pv, bool) else str(pv)
+                    fn.rdl_props = {**merged, **fn.rdl_props}
+
+                # Apply raw_props / raw_unset from RDL_Props (highest priority)
+                if fn.raw_props or fn.raw_unset:
+                    _route_props(fn.raw_props, fn.raw_unset, item, fn)
+
+            # Apply reg-level unset
+            for k in list(item.unset_props):
+                item.rdl_props.pop(k, None)
+
+            # Lift wbuffer_trigger / rbuffer_trigger (from Shadow or RDL_Props) to BindNode
+            w_trig = item.rdl_props.pop("wbuffer_trigger", None)
+            if w_trig is None and item.shadow is not None and "wbuffer_trigger" not in item.unset_props:
+                w_trig = item.shadow.write_trigger
+            if isinstance(w_trig, str) and w_trig:
+                item.lifted_wbuffer_trigger = w_trig
+                route_dynamic_bind(
+                    w_trig,
+                    f"{item.name}->wbuffer_trigger",
+                    w_trig,
+                    item.cell_locs.get("shadow", item.loc),
+                )
+
+            r_trig = item.rdl_props.pop("rbuffer_trigger", None)
+            if r_trig is None and item.shadow is not None and "rbuffer_trigger" not in item.unset_props:
+                r_trig = item.shadow.read_trigger
+            if isinstance(r_trig, str) and r_trig:
+                item.lifted_rbuffer_trigger = r_trig
+                route_dynamic_bind(
+                    r_trig,
+                    f"{item.name}->rbuffer_trigger",
+                    r_trig,
+                    item.cell_locs.get("shadow", item.loc),
+                )
+
+            # Lift field resetsignal to BindNode
+            _lift_resetsignals(item, route_dynamic_bind)
+
+            # Promote regwidth/accesswidth from rdl_props if present
+            if "regwidth" in item.rdl_props:
+                rw_raw = item.rdl_props["regwidth"]
+                if isinstance(rw_raw, bool):
+                    bag.error(
+                        "E012_BAD_SYNTAX",
+                        item.cell_locs.get("props", item.loc),
+                        f"寄存器 '{item.name}' 的 regwidth 必须是整数。",
+                        raw_value=str(rw_raw),
+                    )
+                else:
+                    try:
+                        item.regwidth = int(str(rw_raw), 0)
+                    except ValueError:
+                        bag.error(
+                            "E012_BAD_SYNTAX",
+                            item.cell_locs.get("props", item.loc),
+                            f"寄存器 '{item.name}' 的 regwidth '{rw_raw}' 不是合法整数。",
+                            raw_value=str(rw_raw),
+                        )
+            if "accesswidth" in item.rdl_props:
+                aw_raw = item.rdl_props["accesswidth"]
+                if isinstance(aw_raw, bool):
+                    bag.error(
+                        "E012_BAD_SYNTAX",
+                        item.cell_locs.get("props", item.loc),
+                        f"寄存器 '{item.name}' 的 accesswidth 必须是整数。",
+                        raw_value=str(aw_raw),
+                    )
+                else:
+                    try:
+                        item.accesswidth = int(str(aw_raw), 0)
+                    except ValueError:
+                        bag.error(
+                            "E012_BAD_SYNTAX",
+                            item.cell_locs.get("props", item.loc),
+                            f"寄存器 '{item.name}' 的 accesswidth '{aw_raw}' 不是合法整数。",
+                            raw_value=str(aw_raw),
+                        )
+
+            out.extend(new_enums)
+            out.append(item)
+
+        elif isinstance(item, BindNode):
+            trailing_binds.append(item)
+        else:
+            out.append(item)
+
+    out.extend(trailing_binds)
+    return out, lifted_to_parent
+
+
+def expand_block(block: BlockIR, cfg: AccessMapConfig, bag: DiagnosticBag) -> BlockIR:
+    root_syms = _collect_local_symbols(block.children)
+    if block.reset_name:
+        root_syms.add(block.reset_name)
+    expanded, leftover = _expand_scope(
+        block.children,
+        block.regwidth,
+        cfg,
+        bag,
+        block.stat_assign_hints,
+        is_root=True,
+        parent_symbols=root_syms,
+    )
+    for _, lhs, rhs, loc in leftover:
+        expanded.append(BindNode(loc=loc, expr=f"{lhs} = {rhs};"))
+    block.children = expanded
+    return block

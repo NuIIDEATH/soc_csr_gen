@@ -1,0 +1,23 @@
+{{ src_marker(map_ir.loc, 'addrmap ' ~ map_ir.name) }}
+addrmap {{ map_ir.name }} {
+    name = "{{ esc(map_ir.name) }}";
+{% if map_ir.desc %}
+    desc = "{{ esc(map_ir.desc) }}";
+{% endif %}
+{% for item in items %}
+    {{ src_marker(item.loc, item.inst_name) }}
+{% if item.kind == "SUBMAP" %}
+    {{ item.type_name }} {{ item.inst_decl }};
+{% if item.desc %}
+    {{ item.inst_name }}->desc = "{{ esc(item.desc) }}";
+{% endif %}
+{% else %}
+    external mem {
+        desc = "{{ esc(item.desc or ('Reserved space' if item.kind == 'RSVD' else item.kind)) }}";
+        mementries = {{ item.mementries }};
+        memwidth = {{ item.memwidth }};
+        sw = {{ "r" if item.kind == "RSVD" else "rw" }};
+    } {{ item.inst_decl }};
+{% endif %}
+{% endfor %}
+};

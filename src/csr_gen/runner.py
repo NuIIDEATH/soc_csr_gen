@@ -1,0 +1,215 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from peakrdl_cheader.exporter import CHeaderExporter
+from peakrdl_html import HTMLExporter
+from peakrdl_ipxact import IPXACTExporter
+from peakrdl_regblock import RegblockExporter
+from peakrdl_regblock.cpuif.apb3 import APB3_Cpuif, APB3_Cpuif_flattened
+from peakrdl_regblock.cpuif.apb4 import APB4_Cpuif, APB4_Cpuif_flattened
+from peakrdl_regblock.cpuif.avalon import Avalon_Cpuif, Avalon_Cpuif_flattened
+from peakrdl_regblock.cpuif.axi4lite import AXI4Lite_Cpuif, AXI4Lite_Cpuif_flattened
+from peakrdl_regblock.cpuif.obi import OBI_Cpuif, OBI_Cpuif_flattened
+from peakrdl_regblock.cpuif.passthrough import PassthroughCpuif
+from peakrdl_regblock.cpuif.wishbone import Wishbone_Cpuif, Wishbone_Cpuif_flattened
+from peakrdl_regblock.udps import ALL_UDPS
+from peakrdl_uvm import UVMExporter
+from systemrdl import RDLCompileError, RDLCompiler
+
+from .block_parser import parse_block_sheet
+from .config import AccessMapConfig, load_access_map
+from .diagnostics import DiagnosticBag, SourceLoc, SourceMap, TraceableMessagePrinter
+from .emitter import emit_block_rdl
+from .expander import expand_block
+from .loader import SheetData, load_sheet
+from .models import BlockIR
+from .validator import validate_block
+
+VALID_BLOCK_TARGETS = frozenset({"rdl", "rtl", "html", "cheader", "uvm", "ipxact"})
+
+CPUIF_MAP: dict[str, type[Any]] = {
+    "apb4-flat": APB4_Cpuif_flattened,
+    "apb3-flat": APB3_Cpuif_flattened,
+    "axi4-lite-flat": AXI4Lite_Cpuif_flattened,
+    "avalon-flat": Avalon_Cpuif_flattened,
+    "obi-flat": OBI_Cpuif_flattened,
+    "wishbone-flat": Wishbone_Cpuif_flattened,
+    "apb4": APB4_Cpuif,
+    "apb3": APB3_Cpuif,
+    "axi4-lite": AXI4Lite_Cpuif,
+    "avalon": Avalon_Cpuif,
+    "obi": OBI_Cpuif,
+    "wishbone": Wishbone_Cpuif,
+    "passthrough": PassthroughCpuif,
+}
+
+
+def make_compiler(bag: DiagnosticBag, source_map: SourceMap) -> RDLCompiler:
+    printer = TraceableMessagePrinter(bag, source_map)
+    rdlc = RDLCompiler(message_printer=printer)
+    for udp in ALL_UDPS:
+        rdlc.register_udp(udp, soft=False)
+    return rdlc
+
+
+def build_block_ir_from_sheet(
+    sheet: SheetData,
+    cfg: AccessMapConfig,
+    bag: DiagnosticBag,
+) -> BlockIR | None:
+    block = parse_block_sheet(sheet, cfg, bag)
+    if block is None:
+        return None
+    expand_block(block, cfg, bag)
+    validate_block(block, cfg, bag)
+    return block
+
+
+def build_block_ir(
+    xlsx_path: str | Path,
+    cfg: AccessMapConfig,
+    bag: DiagnosticBag,
+) -> BlockIR | None:
+    sheet = load_sheet(xlsx_path, bag)
+    if sheet is None:
+        return None
+    return build_block_ir_from_sheet(sheet, cfg, bag)
+
+
+def run_block_gen(
+    xlsx_path: str | Path,
+    out_dir: str | Path,
+    *,
+    targets: list[str],
+    cpuif_override: str | None = None,
+    err_if_bad_addr_override: bool | None = None,
+    err_if_bad_rw_override: bool | None = None,
+    access_map_path: str | Path | None = None,
+) -> tuple[int, DiagnosticBag, list[str]]:
+    """Run full Block pipeline. Returns (exit_code, bag, stat_assign_hints)."""
+    bag = DiagnosticBag()
+
+    target_set = {t.strip().lower() for t in targets if t.strip()}
+    if not target_set:
+        bag.error(
+            "E001_BAD_HEADER",
+            SourceLoc(file=str(xlsx_path), row=1),
+            "导出目标 --targets 不能为空。",
+            hint=f"合法目标: {', '.join(sorted(VALID_BLOCK_TARGETS))}。",
+        )
+        return 3, bag, []
+    unknown_targets = sorted(target_set - VALID_BLOCK_TARGETS)
+    if unknown_targets:
+        bag.error(
+            "E001_BAD_HEADER",
+            SourceLoc(file=str(xlsx_path), row=1),
+            f"不支持的导出目标: {', '.join(unknown_targets)}。",
+            hint=f"合法目标: {', '.join(sorted(VALID_BLOCK_TARGETS))}。",
+        )
+        return 3, bag, []
+
+    if cpuif_override is not None and cpuif_override.strip().lower() not in CPUIF_MAP:
+        bag.error(
+            "E001_BAD_HEADER",
+            SourceLoc(file=str(xlsx_path), row=1),
+            f"不支持的 CPUIF '{cpuif_override}'。",
+            raw_value=cpuif_override,
+            hint=f"合法值: {', '.join(CPUIF_MAP.keys())}。",
+        )
+        return 3, bag, []
+
+    try:
+        cfg = load_access_map(access_map_path)
+    except Exception as exc:
+        bag.error("E001_BAD_HEADER", SourceLoc(file=str(access_map_path), row=1), f"加载 access_map 失败: {exc}")
+        return 3, bag, []
+
+    block = build_block_ir(xlsx_path, cfg, bag)
+    if block is None or bag.has_errors():
+        return 1, bag, []
+
+    out = Path(out_dir)
+    rdl_dir = out / "rdl"
+    rdl_dir.mkdir(parents=True, exist_ok=True)
+    rdl_path = rdl_dir / f"{block.name}.rdl"
+
+    source_map = SourceMap()
+    emit_block_rdl(block, rdl_path, source_map=source_map)
+
+    if block.stat_assign_hints:
+        hints_path = out / f"{block.name}_integration_hints.txt"
+        hints_path.write_text("\n".join(block.stat_assign_hints) + "\n", encoding="utf-8")
+
+    # Always compile with RDLCompiler so `include relative to xlsx_path works
+    rdlc = make_compiler(bag, source_map)
+    src_dir = str(Path(xlsx_path).resolve().parent)
+    try:
+        rdlc.compile_file(str(rdl_path), incl_search_paths=[src_dir])
+        root = rdlc.elaborate(top_def_name=block.name)
+    except RDLCompileError:
+        return 2, bag, block.stat_assign_hints
+    except Exception as exc:
+        bag.error(
+            "E_PEAKRDL",
+            block.loc,
+            f"PeakRDL 编译/Elaborate 异常: {exc}",
+        )
+        return 2, bag, block.stat_assign_hints
+
+    eff_cpuif = (cpuif_override.strip() if cpuif_override is not None else block.cpuif).lower()
+    if eff_cpuif not in CPUIF_MAP:
+        bag.error(
+            "E001_BAD_HEADER",
+            block.loc,
+            f"不支持的 CPUIF '{eff_cpuif}'。",
+            hint=f"合法值: {', '.join(CPUIF_MAP.keys())}。",
+        )
+        return 3, bag, block.stat_assign_hints
+
+    eff_bad_addr = block.err_if_bad_addr if err_if_bad_addr_override is None else err_if_bad_addr_override
+    eff_bad_rw = block.err_if_bad_rw if err_if_bad_rw_override is None else err_if_bad_rw_override
+
+    try:
+        if "rtl" in target_set:
+            rtl_dir = out / "rtl"
+            rtl_dir.mkdir(parents=True, exist_ok=True)
+            exp = RegblockExporter()
+            exp.export(
+                root,
+                str(rtl_dir),
+                cpuif_cls=CPUIF_MAP[eff_cpuif],
+                err_if_bad_addr=eff_bad_addr,
+                err_if_bad_rw=eff_bad_rw,
+                retime_read_response=False,
+                generate_hwif_report=True,
+                module_name=block.name,
+            )
+        if "html" in target_set:
+            html_dir = out / "html"
+            html_dir.mkdir(parents=True, exist_ok=True)
+            HTMLExporter().export(root, str(html_dir))
+        if "cheader" in target_set:
+            ch_dir = out / "cheader"
+            ch_dir.mkdir(parents=True, exist_ok=True)
+            CHeaderExporter().export(root, str(ch_dir / f"{block.name}.h"))
+        if "uvm" in target_set:
+            uvm_dir = out / "uvm"
+            uvm_dir.mkdir(parents=True, exist_ok=True)
+            UVMExporter().export(root, str(uvm_dir / f"{block.name}_ral.sv"), reuse_class_definitions=True)
+        if "ipxact" in target_set:
+            ix_dir = out / "ipxact"
+            ix_dir.mkdir(parents=True, exist_ok=True)
+            IPXACTExporter().export(root, str(ix_dir / f"{block.name}.xml"))
+    except RDLCompileError:
+        return 2, bag, block.stat_assign_hints
+    except Exception as exc:
+        bag.error(
+            "E_PEAKRDL",
+            block.loc,
+            f"PeakRDL 后端导出异常: {exc}",
+        )
+        return 2, bag, block.stat_assign_hints
+
+    return 0, bag, block.stat_assign_hints

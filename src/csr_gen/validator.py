@@ -1,0 +1,775 @@
+from __future__ import annotations
+
+import difflib
+import math
+import re
+
+from .config import AccessMapConfig
+from .diagnostics import DiagnosticBag, SourceLoc
+from .models import (
+    BlockIR,
+    EnumNode,
+    MemNode,
+    RegFileNode,
+    RegNode,
+    RsvdNode,
+    ScopeItem,
+    SignalNode,
+)
+
+OFFICIAL_UDPS = frozenset(
+    {
+        "buffer_writes",
+        "wbuffer_trigger",
+        "buffer_reads",
+        "rbuffer_trigger",
+        "rd_swacc",
+        "wr_swacc",
+        "intwidth",
+        "fracwidth",
+        "is_signed",
+    }
+)
+
+
+def _next_pow2(n: int) -> int:
+    if n <= 1:
+        return 1
+    return 1 << (n - 1).bit_length()
+
+
+def _align_up(addr: int, align: int) -> int:
+    if align <= 1:
+        return addr
+    rem = addr % align
+    return addr if rem == 0 else addr + (align - rem)
+
+
+def _total_elems(dims: list[int]) -> int:
+    return math.prod(dims) if dims else 1
+
+
+def _is_valid_width(w: int) -> bool:
+    return w >= 8 and (w & (w - 1)) == 0
+
+
+def _strip_index(seg: str) -> str:
+    return re.sub(r"\[[^\]]*\]", "", seg).strip()
+
+
+def _validate_reg_fields(
+    reg: RegNode,
+    default_regwidth: int,
+    cfg: AccessMapConfig,
+    bag: DiagnosticBag,
+    parity_default: bool,
+) -> None:
+    if reg.external and reg.shadow is not None:
+        bag.error(
+            "E105_EXT_REG_SHADOW",
+            reg.cell_locs.get("shadow", reg.loc),
+            f"EXT_REG '{reg.name}' 禁止叠加 Shadow 属性。",
+        )
+
+    non_rsvd = [f for f in reg.fields if not f.is_reserved]
+    if not non_rsvd:
+        bag.error(
+            "E012_BAD_SYNTAX",
+            reg.loc,
+            f"寄存器 '{reg.name}' 不包含任何有效字段（不能为 0 字段寄存器）。",
+            hint="请至少为该寄存器添加一个非保留字段。",
+        )
+
+    if reg.regwidth is not None and not _is_valid_width(reg.regwidth):
+        bag.error(
+            "E012_BAD_SYNTAX",
+            reg.cell_locs.get("props", reg.loc),
+            f"寄存器 '{reg.name}' 的 regwidth ({reg.regwidth}) 必须是 >= 8 的 2 的幂。",
+            raw_value=str(reg.regwidth),
+            hint="合法值示例: 8, 16, 32, 64, 128。",
+        )
+    if reg.accesswidth is not None and not _is_valid_width(reg.accesswidth):
+        bag.error(
+            "E012_BAD_SYNTAX",
+            reg.cell_locs.get("props", reg.loc),
+            f"寄存器 '{reg.name}' 的 accesswidth ({reg.accesswidth}) 必须是 >= 8 的 2 的幂。",
+            raw_value=str(reg.accesswidth),
+            hint="合法值示例: 8, 16, 32, 64。",
+        )
+
+    explicit_rw = reg.regwidth
+    max_msb = max((f.msb for f in reg.fields), default=0)
+
+    if explicit_rw is None and max_msb >= default_regwidth:
+        inferred_rw = max(64, _next_pow2(max_msb + 1))
+        reg.regwidth = inferred_rw
+        reg.accesswidth = default_regwidth
+        reg.rdl_props.setdefault("regwidth", str(inferred_rw))
+        reg.rdl_props.setdefault("accesswidth", str(default_regwidth))
+        bag.warn(
+            "W101_WIDE_REG_INFERRED",
+            reg.loc,
+            f"寄存器 '{reg.name}' 字段最高位 ({max_msb}) 达到或超过默认 regwidth ({default_regwidth})，已自动推导 regwidth={inferred_rw}; accesswidth={default_regwidth}。",
+            hint="如需跨拍原子读写，请按需在 Shadow 列手动配置 W 或 R。",
+        )
+
+    eff_rw = reg.regwidth if (reg.regwidth is not None and _is_valid_width(reg.regwidth)) else default_regwidth
+    eff_aw = reg.accesswidth if (reg.accesswidth is not None and _is_valid_width(reg.accesswidth)) else default_regwidth
+    if eff_aw > eff_rw:
+        reg.accesswidth = eff_rw
+        reg.rdl_props["accesswidth"] = str(eff_rw)
+
+    # O(N log N) sorted interval sweep for bit overlap (including rsvd fields)
+    intervals = sorted(reg.fields, key=lambda f: (f.lsb, f.msb))
+    prev_f = None
+    for fn in intervals:
+        if prev_f is not None and fn.lsb <= prev_f.msb:
+            bag.error(
+                "E102_BIT_OVERLAP",
+                fn.cell_locs.get("bits", fn.loc),
+                f"字段 '{fn.name}' [{fn.msb}:{fn.lsb}] 与字段 '{prev_f.name}' [{prev_f.msb}:{prev_f.lsb}] 位域重叠。",
+                raw_value=f"[{fn.msb}:{fn.lsb}]",
+                related_loc=prev_f.loc,
+                hint="调整位域范围消除重叠。",
+            )
+            if fn.msb > prev_f.msb:
+                prev_f = fn
+        else:
+            prev_f = fn
+
+    seen_fields: dict[str, SourceLoc] = {}
+    for fn in reg.fields:
+        # Bit range check
+        if fn.msb >= eff_rw:
+            bag.error(
+                "E101_BIT_OUT_OF_RANGE",
+                fn.cell_locs.get("bits", fn.loc),
+                f"字段 '{fn.name}' 位域 [{fn.msb}:{fn.lsb}] 超出寄存器 '{reg.name}' 位宽 ({eff_rw})。",
+                raw_value=f"[{fn.msb}:{fn.lsb}]",
+                hint=f"将最高位调整至 <= {eff_rw - 1}，或显式设置 regwidth。",
+            )
+
+        if fn.is_reserved:
+            continue
+
+        # Duplicate field name
+        if fn.name in seen_fields:
+            bag.error(
+                "E003_DUPLICATE_NAME",
+                fn.loc,
+                f"寄存器 '{reg.name}' 内字段 '{fn.name}' 重名。",
+                raw_value=fn.name,
+                related_loc=seen_fields[fn.name],
+            )
+        else:
+            seen_fields[fn.name] = fn.loc
+
+        # Only macro-expanded fields (origin != "user") bypass field_access validation
+        acc_key = fn.access.upper()
+        is_macro_field = fn.origin != "user"
+        acc_spec = None if is_macro_field else cfg.field_access.get(acc_key)
+
+        if not is_macro_field and acc_spec is None:
+            matches = difflib.get_close_matches(acc_key, list(cfg.field_access.keys()), n=3, cutoff=0.4)
+            hint = f"是否指 {', '.join(matches)}？" if matches else f"合法值示例: {', '.join(list(cfg.field_access.keys())[:8])}。"
+            bag.error(
+                "E106_UNKNOWN_ACCESS",
+                fn.cell_locs.get("access", fn.loc),
+                f"未知的 Access 属性 '{fn.access}'。",
+                raw_value=fn.access,
+                hint=hint,
+            )
+
+        # Reset validation (use bit_length to avoid huge 1<<width allocation)
+        width = max(1, fn.msb - fn.lsb + 1)
+        if fn.reset_val is not None:
+            if fn.reset_val.bit_length() > width:
+                max_hint = f"0x{(1 << width) - 1:x}" if width <= 64 else f"2^{width}-1"
+                bag.error(
+                    "E103_RESET_INVALID",
+                    fn.cell_locs.get("reset", fn.loc),
+                    f"字段 '{fn.name}' ({width}-bit) 复位值 {fn.reset_raw or fn.reset_val} 超出最大值 {max_hint}。",
+                    raw_value=fn.reset_raw,
+                    hint=f"请将复位值调整到 [0, {max_hint}] 范围内。",
+                )
+            if fn.reset_lit_width is not None and fn.reset_lit_width != width:
+                bag.warn(
+                    "W103_RESET_WIDTH_MISMATCH",
+                    fn.cell_locs.get("reset", fn.loc),
+                    f"字段 '{fn.name}' ({width}-bit) 的复位字面量声明位宽为 {fn.reset_lit_width}-bit。",
+                    raw_value=fn.reset_raw,
+                    hint=f"建议改为 {width}'h... 或 {width}'b... 以保持位宽一致。",
+                )
+
+        if acc_spec is not None:
+            pol = acc_spec.reset_policy
+            # EXT_REG (e.g., FIFO) relaxes required -> optional
+            if reg.external and pol == "required":
+                pol = "optional"
+            if pol == "required" and fn.reset_val is None:
+                bag.error(
+                    "E103_RESET_INVALID",
+                    fn.cell_locs.get("reset", fn.loc),
+                    f"字段 '{fn.name}' (Access={fn.access}) 的 reset_policy 为 required，必须填写复位值。",
+                    raw_value=fn.reset_raw,
+                    hint="请填写显式复位值（如 0x0）。",
+                )
+            elif pol == "forbidden" and fn.reset_val is not None:
+                bag.error(
+                    "E103_RESET_INVALID",
+                    fn.cell_locs.get("reset", fn.loc),
+                    f"字段 '{fn.name}' (Access={fn.access}) 的 reset_policy 为 forbidden，不允许填写复位值。",
+                    raw_value=fn.reset_raw,
+                    hint="请清空 Reset 列或填写 '-'。",
+                )
+            elif pol == "zero_only":
+                if fn.reset_val is None:
+                    fn.reset_val = 0
+                    fn.reset_raw = "0"
+                elif fn.reset_val != 0:
+                    bag.error(
+                        "E103_RESET_INVALID",
+                        fn.cell_locs.get("reset", fn.loc),
+                        f"字段 '{fn.name}' (Access={fn.access}) 的 reset_policy 为 zero_only，复位值必须为 0。",
+                        raw_value=fn.reset_raw,
+                        hint="请将 Reset 改为 0 或留空。",
+                    )
+
+        # Apply field unset_props
+        for k in list(fn.unset_props):
+            fn.rdl_props.pop(k, None)
+
+        # W107: explicit paritycheck on pure wire field (sw=r, hw=w, no we/wel)
+        sw_p = fn.rdl_props.get("sw")
+        hw_p = fn.rdl_props.get("hw")
+        has_we = (fn.rdl_props.get("we") is True) or (fn.rdl_props.get("wel") is True)
+        explicit_parity = fn.rdl_props.get("paritycheck") is True
+        if sw_p == "r" and hw_p == "w" and not has_we and explicit_parity:
+            bag.warn(
+                "W107_PARITY_ON_WIRE",
+                fn.cell_locs.get("props", fn.loc),
+                f"纯组合线网字段 '{fn.name}' (sw=r; hw=w 无 we) 显式开启了 paritycheck。",
+                hint="组合输入无存储体，建议移除 paritycheck=true 或使用 !paritycheck。",
+            )
+        _ = parity_default
+
+
+def _collect_udps(block: BlockIR) -> None:
+    def walk(items: list[ScopeItem]) -> None:
+        for item in items:
+            if isinstance(item, RegFileNode):
+                for k in item.rdl_props:
+                    if k in OFFICIAL_UDPS:
+                        block.used_udps.add(k)
+                walk(item.children)
+            elif isinstance(item, RegNode):
+                for k in item.rdl_props:
+                    if k in OFFICIAL_UDPS:
+                        block.used_udps.add(k)
+                if item.lifted_wbuffer_trigger:
+                    block.used_udps.add("wbuffer_trigger")
+                if item.lifted_rbuffer_trigger:
+                    block.used_udps.add("rbuffer_trigger")
+                for fn in item.fields:
+                    for k in fn.rdl_props:
+                        if k in OFFICIAL_UDPS:
+                            block.used_udps.add(k)
+            elif isinstance(item, MemNode):
+                for k in item.rdl_props:
+                    if k in OFFICIAL_UDPS:
+                        block.used_udps.add(k)
+
+    walk(block.children)
+
+
+def _validate_enum_node(en: EnumNode, bag: DiagnosticBag) -> None:
+    if not en.items:
+        bag.error(
+            "E303_ENUM_INVALID",
+            en.loc,
+            f"枚举 '{en.name}' 不包含任何枚举项。",
+            hint="请至少为该 ENUM 添加一个枚举项。",
+        )
+        return
+    seen_names: dict[str, SourceLoc] = {}
+    seen_vals: dict[int, SourceLoc] = {}
+    for ei in en.items:
+        if ei.name in seen_names:
+            bag.error(
+                "E303_ENUM_INVALID",
+                ei.loc,
+                f"枚举 '{en.name}' 中存在重名枚举项 '{ei.name}'。",
+                raw_value=ei.name,
+                related_loc=seen_names[ei.name],
+            )
+        else:
+            seen_names[ei.name] = ei.loc
+        if ei.value in seen_vals:
+            bag.error(
+                "E303_ENUM_INVALID",
+                ei.loc,
+                f"枚举 '{en.name}' 中枚举项 '{ei.name}' 的值 ({ei.value}) 与已有项重复。",
+                raw_value=str(ei.value),
+                related_loc=seen_vals[ei.value],
+            )
+        else:
+            seen_vals[ei.value] = ei.loc
+
+
+def _validate_scope(
+    items: list[ScopeItem],
+    default_regwidth: int,
+    cfg: AccessMapConfig,
+    bag: DiagnosticBag,
+    parity_default: bool,
+    parent_signals: dict[str, SignalNode],
+    parent_regs: dict[str, RegNode],
+    parent_regfiles: dict[str, RegFileNode],
+    parent_enums: dict[str, EnumNode],
+    initial_seen: dict[str, SourceLoc] | None = None,
+) -> int:
+    """Validate a scope (Pass 1, 2, 3) and return its total aligned size in bytes."""
+    local_signals: dict[str, SignalNode] = {}
+    local_regs: dict[str, RegNode] = {}
+    local_regfiles: dict[str, RegFileNode] = {}
+    local_enums: dict[str, EnumNode] = {}
+    seen_names: dict[str, SourceLoc] = dict(initial_seen or {})
+
+    # Pre-register signals, enums, regs, regfiles for Pass 3 cross-refs and Pass 1 dup checks
+    for item in items:
+        if isinstance(item, SignalNode):
+            if item.name in seen_names:
+                bag.error(
+                    "E003_DUPLICATE_NAME",
+                    item.loc,
+                    f"同作用域存在重名对象 '{item.name}'。",
+                    raw_value=item.name,
+                    related_loc=seen_names[item.name],
+                )
+            else:
+                seen_names[item.name] = item.loc
+            local_signals[item.name] = item
+        elif isinstance(item, EnumNode):
+            _validate_enum_node(item, bag)
+            if item.name in seen_names:
+                bag.error(
+                    "E003_DUPLICATE_NAME",
+                    item.loc,
+                    f"同作用域存在重名枚举 '{item.name}'。",
+                    raw_value=item.name,
+                    related_loc=seen_names[item.name],
+                )
+            else:
+                seen_names[item.name] = item.loc
+            local_enums[item.name] = item
+        elif isinstance(item, (RegNode, MemNode, RsvdNode, RegFileNode)):
+            if item.name in seen_names:
+                bag.error(
+                    "E003_DUPLICATE_NAME",
+                    item.loc,
+                    f"同作用域存在重名对象 '{item.name}'。",
+                    raw_value=item.name,
+                    related_loc=seen_names[item.name],
+                )
+            else:
+                seen_names[item.name] = item.loc
+            if isinstance(item, RegNode):
+                local_regs[item.name] = item
+            elif isinstance(item, RegFileNode):
+                local_regfiles[item.name] = item
+
+    all_signals = {**parent_signals, **local_signals}
+    all_regs = {**parent_regs, **local_regs}
+    all_regfiles = {**parent_regfiles, **local_regfiles}
+    all_enums = {**parent_enums, **local_enums}
+
+    # Pass 1 & 2
+    cursor = 0
+    placed: list[tuple[int, int, str, SourceLoc]] = []  # (start, end, name, loc)
+
+    def check_overlap(start: int, end: int, name: str, loc: SourceLoc) -> None:
+        for p_start, p_end, p_name, p_loc in placed:
+            if start < p_end and p_start < end:
+                bag.error(
+                    "E203_ADDR_OVERLAP",
+                    loc,
+                    f"对象 '{name}' 占用地址 [0x{start:04X}, 0x{end:04X})，与 '{p_name}' 占用区间 [0x{p_start:04X}, 0x{p_end:04X}) 重叠。",
+                    raw_value=f"0x{start:04X}",
+                    related_loc=p_loc,
+                    hint=f"将 '{name}' 的 Offset 调整至 >= 0x{p_end:04X}，或清空 Offset 列自动顺延。",
+                )
+                break
+        placed.append((start, end, name, loc))
+
+    for item in items:
+        if isinstance(item, RegNode):
+            _validate_reg_fields(item, default_regwidth, cfg, bag, parity_default)
+            eff_rw = item.regwidth if (item.regwidth is not None and _is_valid_width(item.regwidth)) else default_regwidth
+            eff_aw = item.accesswidth if (item.accesswidth is not None and _is_valid_width(item.accesswidth)) else default_regwidth
+            elem_size = eff_rw // 8
+            align = max(1, eff_aw // 8)
+            n_elems = _total_elems(item.array_dims)
+
+            if item.stride is not None:
+                if item.stride < elem_size:
+                    bag.error(
+                        "E202_STRIDE_TOO_SMALL",
+                        item.cell_locs.get("regname", item.loc),
+                        f"数组 '{item.name}' 步长 (0x{item.stride:X}) 小于单元素大小 (0x{elem_size:X})。",
+                        hint=f"将步长调整为 >= 0x{elem_size:X}。",
+                    )
+                total_size = (n_elems - 1) * item.stride + elem_size
+            else:
+                total_size = n_elems * elem_size
+
+            if item.offset is not None:
+                addr = item.offset
+            elif item.rel_offset is not None:
+                addr = _align_up(cursor + item.rel_offset, align)
+            else:
+                addr = _align_up(cursor, align)
+
+            if addr % align != 0:
+                bag.error(
+                    "E204_OFFSET_UNALIGNED",
+                    item.cell_locs.get("offset", item.loc),
+                    f"寄存器 '{item.name}' 偏移 0x{addr:04X} 未按 accesswidth/8 ({align}B) 对齐。",
+                    raw_value=f"0x{addr:04X}",
+                    hint=f"建议对齐地址: 0x{_align_up(addr, align):04X}。",
+                )
+
+            item.computed_offset = addr
+            item.computed_size = total_size
+            check_overlap(addr, addr + total_size, item.name, item.cell_locs.get("offset", item.loc))
+            cursor = max(cursor, addr + total_size)
+
+        elif isinstance(item, MemNode):
+            # SystemRDL 2.0: mem word stride is next power-of-2 >= ceil(memwidth / 8)
+            word_bytes = _next_pow2(max(1, math.ceil(item.memwidth / 8)))
+            total_size = item.entries * word_bytes
+            pow2_align = _next_pow2(total_size)
+
+            if item.offset is not None:
+                addr = item.offset
+            elif item.rel_offset is not None:
+                addr = _align_up(cursor + item.rel_offset, pow2_align)
+            else:
+                addr = _align_up(cursor, pow2_align)
+
+            if addr % pow2_align != 0:
+                suggested = _align_up(addr, pow2_align)
+                bag.error(
+                    "E201_MEM_UNALIGNED",
+                    item.cell_locs.get("offset", item.loc),
+                    f"MEM '{item.name}' (总大小 0x{total_size:X}) 的偏移 0x{addr:04X} 未按 2 的幂对齐 (0x{pow2_align:X})。",
+                    raw_value=f"0x{addr:04X}",
+                    hint=f"建议将 Offset 调整为 0x{suggested:04X}。",
+                )
+
+            item.computed_offset = addr
+            item.computed_size = total_size
+            check_overlap(addr, addr + total_size, item.name, item.cell_locs.get("offset", item.loc))
+            cursor = max(cursor, addr + total_size)
+
+        elif isinstance(item, RsvdNode):
+            align = max(1, default_regwidth // 8)
+            if item.offset is not None:
+                addr = item.offset
+            elif item.rel_offset is not None:
+                addr = _align_up(cursor + item.rel_offset, align)
+            else:
+                addr = _align_up(cursor, align)
+            item.computed_offset = addr
+            item.computed_size = item.size_bytes
+            if item.size_bytes > 0:
+                check_overlap(addr, addr + item.size_bytes, item.name, item.cell_locs.get("offset", item.loc))
+                cursor = max(cursor, addr + item.size_bytes)
+
+        elif isinstance(item, RegFileNode):
+            has_rf_addr = any(
+                isinstance(ch, (RegNode, MemNode, RegFileNode)) or (isinstance(ch, RsvdNode) and ch.mode != "gap")
+                for ch in item.children
+            )
+            if not has_rf_addr:
+                bag.warn(
+                    "W004_EMPTY_SCOPE",
+                    item.loc,
+                    f"REGFILE '{item.name}' 不包含任何寄存器、存储器或子 REGFILE 定义。",
+                    hint="请在 REGFILE 内添加至少一个地址对象，或删除空 REGFILE。",
+                )
+            elem_size = _validate_scope(
+                item.children,
+                default_regwidth,
+                cfg,
+                bag,
+                parity_default,
+                all_signals,
+                all_regs,
+                all_regfiles,
+                all_enums,
+            )
+            n_elems = _total_elems(item.array_dims)
+            if item.stride is not None:
+                if item.stride < elem_size:
+                    bag.error(
+                        "E202_STRIDE_TOO_SMALL",
+                        item.cell_locs.get("regname", item.loc),
+                        f"REGFILE 数组 '{item.name}' 步长 (0x{item.stride:X}) 小于单元素大小 (0x{elem_size:X})。",
+                        hint=f"将步长调整为 >= 0x{elem_size:X}。",
+                    )
+                total_size = (n_elems - 1) * item.stride + elem_size
+            else:
+                total_size = n_elems * elem_size
+
+            align = _next_pow2(total_size) if item.external else max(1, default_regwidth // 8)
+            if item.offset is not None:
+                addr = item.offset
+            elif item.rel_offset is not None:
+                addr = _align_up(cursor + item.rel_offset, align)
+            else:
+                addr = _align_up(cursor, align)
+
+            if item.external and addr % align != 0:
+                suggested = _align_up(addr, align)
+                bag.error(
+                    "E201_MEM_UNALIGNED",
+                    item.cell_locs.get("offset", item.loc),
+                    f"EXT_REGFILE '{item.name}' (总大小 0x{total_size:X}) 的偏移 0x{addr:04X} 未按 2 的幂对齐 (0x{align:X})。",
+                    raw_value=f"0x{addr:04X}",
+                    hint=f"建议将 Offset 调整为 0x{suggested:04X}。",
+                )
+
+            item.computed_offset = addr
+            item.computed_size = total_size
+            if total_size > 0:
+                check_overlap(addr, addr + total_size, item.name, item.cell_locs.get("offset", item.loc))
+                cursor = max(cursor, addr + total_size)
+
+    # Pass 3: cross-symbol reference checks
+    def _trig_loc(reg_item: RegNode) -> SourceLoc:
+        if reg_item.shadow is None:
+            return reg_item.cell_locs.get("props", reg_item.loc)
+        return reg_item.cell_locs.get("shadow", reg_item.loc)
+
+    def _validate_regfile_path(rf: RegFileNode, rest: list[str], trig: str, reg_item: RegNode) -> None:
+        tloc = _trig_loc(reg_item)
+        if not rest:
+            bag.error(
+                "E301_BAD_SHADOW_TRIGGER",
+                tloc,
+                f"Shadow 触发源 '{trig}' 指向 REGFILE '{rf.name}'，请指定具体寄存器或信号。",
+                raw_value=trig,
+            )
+            return
+        head = _strip_index(rest[0])
+        tail = rest[1:]
+        for ch in rf.children:
+            if isinstance(ch, SignalNode) and ch.name == head:
+                if tail:
+                    bag.error(
+                        "E301_BAD_SHADOW_TRIGGER",
+                        tloc,
+                        f"Shadow 触发源 '{trig}' 在信号 '{ch.name}' 后存在多余路径段 '{'.'.join(tail)}'。",
+                        raw_value=trig,
+                        related_loc=ch.loc,
+                    )
+                    return
+                if (ch.props.get("activehigh") is not True) and (ch.props.get("activelow") is not True):
+                    bag.error(
+                        "E301_BAD_SHADOW_TRIGGER",
+                        tloc,
+                        f"Shadow 触发信号 '{trig}' 缺少 activehigh 或 activelow 属性。",
+                        raw_value=trig,
+                        related_loc=ch.loc,
+                    )
+                return
+            if isinstance(ch, RegNode) and ch.name == head:
+                if len(tail) > 1:
+                    bag.error(
+                        "E301_BAD_SHADOW_TRIGGER",
+                        tloc,
+                        f"Shadow 触发源 '{trig}' 存在多余路径段 '{'.'.join(tail[1:])}'。",
+                        raw_value=trig,
+                        related_loc=ch.loc,
+                    )
+                    return
+                if tail:
+                    fld_name = _strip_index(tail[0])
+                    if not any(f.name == fld_name and not f.is_reserved for f in ch.fields):
+                        bag.error(
+                            "E301_BAD_SHADOW_TRIGGER",
+                            tloc,
+                            f"Shadow 触发源 '{trig}' 中寄存器 '{ch.name}' 不包含字段 '{fld_name}'。",
+                            raw_value=trig,
+                            related_loc=ch.loc,
+                        )
+                return
+            if isinstance(ch, RegFileNode) and ch.name == head:
+                _validate_regfile_path(ch, tail, trig, reg_item)
+                return
+        bag.error(
+            "E301_BAD_SHADOW_TRIGGER",
+            tloc,
+            f"Shadow 触发源 '{trig}' 中 REGFILE '{rf.name}' 不包含子成员 '{head}'。",
+            raw_value=trig,
+            related_loc=rf.loc,
+        )
+
+    for item in items:
+        if not isinstance(item, RegNode):
+            continue
+        triggers_to_check: list[str] = []
+        if item.lifted_wbuffer_trigger:
+            triggers_to_check.append(item.lifted_wbuffer_trigger)
+        elif item.shadow is not None and item.shadow.write_trigger:
+            triggers_to_check.append(item.shadow.write_trigger)
+        if item.lifted_rbuffer_trigger:
+            triggers_to_check.append(item.lifted_rbuffer_trigger)
+        elif item.shadow is not None and item.shadow.read_trigger:
+            triggers_to_check.append(item.shadow.read_trigger)
+
+        tloc = _trig_loc(item)
+        for trig in triggers_to_check:
+            parts = trig.split(".")
+            base_trig = _strip_index(parts[0])
+            if base_trig in all_signals:
+                sig = all_signals[base_trig]
+                if len(parts) > 1:
+                    bag.error(
+                        "E301_BAD_SHADOW_TRIGGER",
+                        tloc,
+                        f"Shadow 触发源 '{trig}' 在信号 '{base_trig}' 后存在多余路径段。",
+                        raw_value=trig,
+                        related_loc=sig.loc,
+                    )
+                elif (sig.props.get("activehigh") is not True) and (sig.props.get("activelow") is not True):
+                    bag.error(
+                        "E301_BAD_SHADOW_TRIGGER",
+                        tloc,
+                        f"Shadow 触发信号 '{base_trig}' 缺少 activehigh 或 activelow 属性。",
+                        raw_value=trig,
+                        related_loc=sig.loc,
+                    )
+            elif base_trig in all_regs:
+                if len(parts) > 2:
+                    bag.error(
+                        "E301_BAD_SHADOW_TRIGGER",
+                        tloc,
+                        f"Shadow 触发源 '{trig}' 存在多余路径段 '{'.'.join(parts[2:])}'。",
+                        raw_value=trig,
+                        related_loc=all_regs[base_trig].loc,
+                    )
+                elif len(parts) == 2:
+                    fld_name = _strip_index(parts[1])
+                    target_reg = all_regs[base_trig]
+                    if not any(f.name == fld_name and not f.is_reserved for f in target_reg.fields):
+                        bag.error(
+                            "E301_BAD_SHADOW_TRIGGER",
+                            tloc,
+                            f"Shadow 触发源 '{trig}' 中寄存器 '{base_trig}' 不包含字段 '{fld_name}'。",
+                            raw_value=trig,
+                            related_loc=target_reg.loc,
+                        )
+            elif base_trig in all_regfiles:
+                _validate_regfile_path(all_regfiles[base_trig], parts[1:], trig, item)
+            else:
+                bag.error(
+                    "E301_BAD_SHADOW_TRIGGER",
+                    tloc,
+                    f"Shadow 触发源 '{trig}' 未在当前或父作用域声明为 SIGNAL 或 REG。",
+                    raw_value=trig,
+                    hint=f"请在表中添加 SIGNAL '{base_trig}' 并指定 activehigh/activelow。",
+                )
+
+        for fn in item.fields:
+            if fn.is_reserved:
+                continue
+            # resetsignal check using dedicated lifted_resetsignal field
+            rst_sig = fn.lifted_resetsignal or (
+                fn.rdl_props.get("resetsignal") if isinstance(fn.rdl_props.get("resetsignal"), str) else None
+            )
+            if isinstance(rst_sig, str) and rst_sig:
+                if rst_sig not in all_signals:
+                    bag.error(
+                        "E302_BAD_RESET_SIGNAL",
+                        fn.cell_locs.get("props", fn.loc),
+                        f"字段 '{fn.name}' 的 resetsignal '{rst_sig}' 未声明。",
+                        raw_value=rst_sig,
+                    )
+                elif all_signals[rst_sig].props.get("field_reset") is not True:
+                    bag.error(
+                        "E302_BAD_RESET_SIGNAL",
+                        fn.cell_locs.get("props", fn.loc),
+                        f"信号 '{rst_sig}' 用作 resetsignal 但缺少 field_reset 属性。",
+                        raw_value=rst_sig,
+                        related_loc=all_signals[rst_sig].loc,
+                    )
+
+            # enum check
+            if fn.enum_ref:
+                if fn.enum_ref not in all_enums:
+                    matches = difflib.get_close_matches(fn.enum_ref, list(all_enums.keys()), n=2, cutoff=0.4)
+                    hint = f"是否指 {', '.join(matches)}？" if matches else "请先使用 ENUM 块定义或使用行内格式 0:IDLE; 1:RUN。"
+                    bag.error(
+                        "E303_ENUM_INVALID",
+                        fn.cell_locs.get("enum", fn.loc),
+                        f"字段 '{fn.name}' 引用的枚举 '{fn.enum_ref}' 未定义。",
+                        raw_value=fn.enum_ref,
+                        hint=hint,
+                    )
+                else:
+                    en = all_enums[fn.enum_ref]
+                    width = max(1, fn.msb - fn.lsb + 1)
+                    for ei in en.items:
+                        if ei.value.bit_length() > width:
+                            max_hint = f"{(1 << width) - 1}" if width <= 64 else f"2^{width}-1"
+                            bag.error(
+                                "E303_ENUM_INVALID",
+                                fn.cell_locs.get("enum", fn.loc),
+                                f"枚举 '{en.name}' 的项 '{ei.name}' 值 ({ei.value}) 超出字段 '{fn.name}' ({width}-bit) 最大值 ({max_hint})。",
+                                raw_value=fn.enum_ref,
+                                related_loc=ei.loc,
+                            )
+
+    return cursor
+
+
+def validate_block(block: BlockIR, cfg: AccessMapConfig, bag: DiagnosticBag) -> BlockIR:
+    root_signals: dict[str, SignalNode] = {}
+    initial_seen: dict[str, SourceLoc] = {}
+    if block.reset_name:
+        rst_sync = "async" if block.reset_style.startswith("async") else "sync"
+        rst_active = "activelow" if block.reset_style.endswith("low") else "activehigh"
+        root_signals[block.reset_name] = SignalNode(
+            loc=block.loc,
+            name=block.reset_name,
+            props={"field_reset": True, "cpuif_reset": True, rst_sync: True, rst_active: True},
+        )
+        initial_seen[block.reset_name] = block.loc
+
+    has_addr_item = any(
+        isinstance(ch, (RegNode, MemNode, RegFileNode)) or (isinstance(ch, RsvdNode) and ch.mode != "gap")
+        for ch in block.children
+    )
+    if not has_addr_item:
+        bag.warn(
+            "W004_EMPTY_SCOPE",
+            block.loc,
+            f"Block '{block.name}' 不包含任何寄存器、存储器或 REGFILE 定义。",
+            hint="请在主体区域添加至少一个 REG / MEM / REGFILE。",
+        )
+
+    _validate_scope(
+        block.children,
+        block.regwidth,
+        cfg,
+        bag,
+        block.parity,
+        root_signals,
+        {},
+        {},
+        {},
+        initial_seen=initial_seen,
+    )
+    _collect_udps(block)
+    return block
