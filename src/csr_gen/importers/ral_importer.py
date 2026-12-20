@@ -675,7 +675,11 @@ def _collect_ast(
     pkg_name: str | None = None,
 ) -> None:
     nt = type(node).__name__
-    if nt == "ModuleDeclarationSyntax" and hasattr(node, "header") and "Package" in type(node.header).__name__:
+    if (
+        nt == "ModuleDeclarationSyntax"
+        and hasattr(node, "header")
+        and getattr(getattr(node.header, "moduleKeyword", None), "valueText", "") == "package"
+    ):
         p_name = node.header.name.valueText
         pkg_params = dict(global_params)
         if hasattr(node, "members"):
