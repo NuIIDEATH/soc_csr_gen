@@ -4,17 +4,18 @@ import os
 import re
 import tempfile
 from pathlib import Path
+from zipfile import ZipFile
 
 import openpyxl
 from openpyxl.formatting.rule import FormulaRule
-from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.styles import Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.workbook.defined_name import DefinedName
 from openpyxl.worksheet.datavalidation import DataValidation
 
 from .block_parser import VALID_CPUIFS, VALID_RST_STYLES
 from .config import AccessMapConfig, load_access_map
-from .loader import BLOCK_CANONICAL_COLS, MAP_CANONICAL_COLS
+from .sheet_design import FONT_MONO, FONT_UI, add_guide_sheet, layout_sheet
 from .syntax import is_valid_module_ident
 
 BLOCK_KIND_OPTIONS = [
@@ -38,19 +39,67 @@ BLOCK_KIND_OPTIONS = [
     "BIND",
 ]
 
-SHADOW_OPTIONS = ["W", "R", "W:", "R:"]
+SHADOW_OPTIONS = ["W", "R"]
 MAP_KIND_OPTIONS = ["SUBMAP", "RSVD", "MEM"]
 SRC_TYPE_OPTIONS = ["AUTO", "XLSX", "RDL", "IPXACT", "RAL"]
 
-_HDR_FILL = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
-_HDR_FONT = Font(color="FFFFFF", bold=True, size=10)
-_META_KEY_FILL = PatternFill(start_color="EFF6FF", end_color="EFF6FF", fill_type="solid")
-_META_KEY_FONT = Font(color="1D4ED8", bold=True, size=10)
-_ERR_FILL = PatternFill(start_color="FEE2E2", end_color="FEE2E2", fill_type="solid")
-_ERR_FONT = Font(color="B91C1C", bold=True)
-_MASK_FILL = PatternFill(start_color="E5E7EB", end_color="E5E7EB", fill_type="solid")
-_MASK_FONT = Font(color="9CA3AF")
-_REQ_FILL = PatternFill(start_color="FEF9C3", end_color="FEF9C3", fill_type="solid")
+_ERR_FILL = PatternFill(start_color="FEF2F2", end_color="FEF2F2", fill_type="solid")
+_ERR_FONT = Font(name=FONT_UI, color="B91C1C", bold=True)
+_ERR_BORDER = Border(
+    left=Side(style="thin", color="F87171"),
+    right=Side(style="thin", color="F87171"),
+    top=Side(style="thin", color="F87171"),
+    bottom=Side(style="thin", color="F87171"),
+)
+_MASK_FILL = PatternFill(start_color="F7F8FA", end_color="F7F8FA", fill_type="solid")
+_MASK_FONT = Font(name=FONT_UI, color="CBD5E1")
+_REQ_FILL = PatternFill(start_color="FFFBEB", end_color="FFFBEB", fill_type="solid")
+_REQ_BORDER = Border(
+    left=Side(style="thin", color="FCD34D"),
+    right=Side(style="thin", color="FCD34D"),
+    top=Side(style="thin", color="FCD34D"),
+    bottom=Side(style="thin", color="FCD34D"),
+)
+_SECTION_FILL = PatternFill(start_color="EEF2F6", end_color="EEF2F6", fill_type="solid")
+_SECTION_FONT = Font(name=FONT_UI, color="334155", bold=True, italic=True)
+_SECTION_BORDER = Border(bottom=Side(style="thin", color="94A3B8"))
+_GROUP_BORDER = Border(top=Side(style="thin", color="CBD5E1"), bottom=Side(style="thin", color="F1F5F9"))
+_CONT_BORDER = Border(bottom=Side(style="thin", color="F1F5F9"))
+_GROUP_FILL = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+
+
+def _add_cf_rule(
+    ws: openpyxl.worksheet.worksheet.Worksheet,
+    cell_range: str,
+    formula: str,
+    prio: int,
+    *,
+    fill: PatternFill | None = None,
+    font: Font | None = None,
+    border: Border | None = None,
+    stop_if_true: bool = True,
+) -> int:
+    rule = FormulaRule(formula=[formula], fill=fill, font=font, border=border, stopIfTrue=stop_if_true)
+    rule.priority = prio
+    ws.conditional_formatting.add(cell_range, rule)
+    return prio + 1
+
+
+def _font_color_rule(
+    ws: openpyxl.worksheet.worksheet.Worksheet,
+    cell_range: str,
+    formula: str,
+    fg: str,
+    prio: int,
+) -> int:
+    return _add_cf_rule(
+        ws,
+        cell_range,
+        formula,
+        prio,
+        font=Font(name=FONT_MONO, size=9.5, color=fg, bold=True),
+        stop_if_true=False,
+    )
 
 
 def _register_dropdown_list(
@@ -84,6 +133,7 @@ def _apply_3tier_cf(
             formula=[f'AND({mask_formula},{first_cell}<>"")'],
             fill=_ERR_FILL,
             font=_ERR_FONT,
+            border=_ERR_BORDER,
             stopIfTrue=True,
         )
         r1.priority = prio
@@ -93,7 +143,7 @@ def _apply_3tier_cf(
             formula=[mask_formula],
             fill=_MASK_FILL,
             font=_MASK_FONT,
-            stopIfTrue=True,
+            stopIfTrue=False,
         )
         r2.priority = prio
         ws.conditional_formatting.add(cell_range, r2)
@@ -102,6 +152,7 @@ def _apply_3tier_cf(
         r3 = FormulaRule(
             formula=[f'AND({req_formula},{first_cell}="")'],
             fill=_REQ_FILL,
+            border=_REQ_BORDER,
             stopIfTrue=False,
         )
         r3.priority = prio
@@ -110,7 +161,7 @@ def _apply_3tier_cf(
     return prio
 
 
-def _save_workbook_atomic(wb: openpyxl.Workbook, out: Path, *, overwrite: bool = False) -> Path:
+def save_workbook_atomic(wb: openpyxl.Workbook, out: Path, *, overwrite: bool = False) -> Path:
     if out.suffix.lower() != ".xlsx":
         raise ValueError(f"输出文件必须以 .xlsx 结尾: {out}")
     if out.exists():
@@ -123,7 +174,16 @@ def _save_workbook_atomic(wb: openpyxl.Workbook, out: Path, *, overwrite: bool =
     os.close(fd)
     tmp_path = Path(tmp_name)
     try:
-        wb.save(tmp_path)
+        # Verify the ZIP members before replacing a usable template. Retry one
+        # transient checksum failure, but never publish a persistently bad file.
+        for _ in range(2):
+            wb.save(tmp_path)
+            with ZipFile(tmp_path) as archive:
+                bad_member = archive.testzip()
+            if bad_member is None:
+                break
+        else:
+            raise OSError(f"写入模板时 CRC 校验失败: {bad_member}")
         os.replace(tmp_path, out)
     except Exception:
         tmp_path.unlink(missing_ok=True)
@@ -162,6 +222,9 @@ def generate_block_template(
     ws = wb.active
     ws.title = "Sheet1"
 
+    # Visible Tab 2: Quick Reference Guide
+    add_guide_sheet(wb, cfg, is_block=True)
+
     # Hidden _dropdowns sheet
     dd = wb.create_sheet("_dropdowns")
     dd.sheet_state = "hidden"
@@ -179,43 +242,23 @@ def generate_block_template(
 
     # Row 1-8 metadata header
     meta_rows = [
-        ("@type", "block", "固定值 block"),
+        ("@type", "block", "Register definition sheet"),
         ("@module", stem, f"{stem} register block"),
-        ("@regwidth", "32", "默认寄存器位宽（32 / 64）"),
+        ("@regwidth", "32", "Default register width in bits"),
         ("@reset", "arst_n", "async_low"),
-        ("@cpuif", "apb4-flat", "PeakRDL 内置 CPUIF 总线接口"),
-        ("@err_if_bad_addr", "false", "未映射地址返回总线错误"),
-        ("@err_if_bad_rw", "false", "非法读写权限返回总线错误"),
-        ("@parity", "true" if with_examples else "false", "全局开启寄存器存储体 paritycheck"),
+        ("@cpuif", "apb4-flat", "Bus interface for generated RTL"),
+        ("@err_if_bad_addr", "false", "Report unmapped addresses"),
+        ("@err_if_bad_rw", "false", "Report invalid reads and writes"),
+        ("@parity", "true" if with_examples else "false", "Check parity on stored fields"),
     ]
-    for idx, (k, v, d) in enumerate(meta_rows, start=1):
-        ck = ws.cell(idx, 1, k)
-        ck.fill = _META_KEY_FILL
-        ck.font = _META_KEY_FONT
-        ws.cell(idx, 2, v)
-        ws.cell(idx, 3, d)
-
-    # Row 10 body header
-    hdr_row = 10
-    for col_i, col_name in enumerate(BLOCK_CANONICAL_COLS, start=1):
-        cell = ws.cell(hdr_row, col_i, col_name)
-        cell.fill = _HDR_FILL
-        cell.font = _HDR_FONT
-        cell.alignment = Alignment(horizontal="center", vertical="center")
-
-    # Column widths
-    widths = [24, 12, 22, 20, 10, 14, 14, 16, 22, 34, 42]
-    for col_i, w in enumerate(widths, start=1):
-        ws.column_dimensions[get_column_letter(col_i)].width = w
-
-    ws.freeze_panes = "A11"
+    layout_sheet(ws, meta_rows)
 
     # Hidden helper column Z (_eff_kind)
     ws.column_dimensions["Z"].hidden = True
     ws.cell(10, 26, "_eff_kind")
     # Row 11 must NOT reference Z10 ("_eff_kind")
     ws.cell(11, 26, '=IF(OR(LEFT(TRIM(A11),1)="#",LEFT(TRIM(A11),2)="//"),"",IF(A11<>"",UPPER(TRIM(A11)),IF(C11<>"","REG","")))')
-    for r in range(12, 511):
+    for r in range(12, 1511):
         prev_cont = f'IF(OR(Z{r-1}="REG",Z{r-1}="EXT_REG",LEFT(Z{r-1},4)="INTR",Z{r-1}="ENUM"),Z{r-1},"")'
         ws.cell(
             r,
@@ -224,13 +267,23 @@ def generate_block_template(
         )
 
     # Data validations (header)
-    def add_dv(sqref: str, formula1: str, err_style: str = "stop") -> None:
+    def add_dv(
+        sqref: str,
+        formula1: str,
+        err_style: str = "stop",
+        *,
+        prompt_title: str | None = None,
+        prompt: str | None = None,
+    ) -> None:
         dv = DataValidation(
             type="list",
             formula1=formula1,
             allow_blank=True,
             errorStyle=err_style,
             showErrorMessage=True,
+            showInputMessage=bool(prompt),
+            promptTitle=prompt_title,
+            prompt=prompt,
         )
         ws.add_data_validation(dv)
         dv.add(sqref)
@@ -240,15 +293,29 @@ def generate_block_template(
     add_dv("C4", "=DV_RST_STYLE", "stop")
     add_dv("B5", "=DV_CPUIF", "stop")
     add_dv("B6:B8", "=DV_BOOL", "stop")
-    add_dv("A11:A510", "=DV_BLOCK_KIND", "information")
     add_dv(
-        "F11:F510",
+        "A11:A1510",
+        "=DV_BLOCK_KIND",
+        "information",
+        prompt_title="Kind",
+        prompt="REG / EXT_REG / INTR(...) / MEM / REGFILE / END_REGFILE / RSVD / SIGNAL / ENUM / BIND. Start with # for a section banner.",
+    )
+    add_dv(
+        "F11:F1510",
         '=IF(LEFT($Z11,4)="INTR",DV_INTR_EDGE,IF($Z11="MEM",DV_MEM_ACCESS,IF(OR($Z11="REG",$Z11="EXT_REG",$Z11=""),DV_FIELD_ACCESS,DV_EMPTY)))',
         "information",
+        prompt_title="Access",
+        prompt="Field policy (RW, RO, W1C, RW1, CNT_RO...), INTR edge (POS/NEG/LEVEL/NONSTICKY), or MEM (RW/RO/WO). See Guide tab.",
     )
-    add_dv("H11:H510", "=DV_SHADOW", "information")
+    add_dv(
+        "H11:H1510",
+        "=DV_SHADOW",
+        "information",
+        prompt_title="Shadow",
+        prompt="Select W or R, or type W:<trigger> / R:<trigger> (e.g. W:vsync_commit).",
+    )
 
-    # 3-tier Conditional formatting (Row 11:510) gated by non-empty & non-comment row
+    # 4-layer Conditional formatting (Row 11:1510), all gated by COUNTA($A11:$K11)>0
     active_gate = 'COUNTA($A11:$K11)>0,LEFT(TRIM($A11),1)<>"#",LEFT(TRIM($A11),2)<>"//"'
     rf_cond = 'LEFT($Z11,7)="REGFILE",$Z11="EXT_REGFILE"'
     raw_masks = {
@@ -260,7 +327,7 @@ def generate_block_template(
         "G": f'OR($Z11="MEM",{rf_cond},$Z11="END_REGFILE",LEFT($Z11,4)="RSVD",$Z11="SIGNAL",$Z11="INCLUDE",$Z11="PROP",$Z11="BIND",UPPER(TRIM($F11))="RO",LOWER(TRIM($D11))="rsvd",LOWER(TRIM($D11))="reserved",TRIM($D11)="-")',
         "H": f'OR(AND($A11="",$C11="",$Z11<>""),$Z11="EXT_REG",LEFT($Z11,4)="INTR",$Z11="MEM",{rf_cond},$Z11="END_REGFILE",LEFT($Z11,4)="RSVD",$Z11="SIGNAL",$Z11="ENUM",$Z11="INCLUDE",$Z11="PROP",$Z11="BIND")',
         "I": f'OR(LEFT($Z11,4)="INTR",$Z11="MEM",{rf_cond},$Z11="END_REGFILE",LEFT($Z11,4)="RSVD",$Z11="SIGNAL",$Z11="ENUM",$Z11="INCLUDE",$Z11="PROP",$Z11="BIND",LOWER(TRIM($D11))="rsvd",LOWER(TRIM($D11))="reserved",TRIM($D11)="-")',
-        "J": 'OR($Z11="END_REGFILE",LEFT($Z11,4)="RSVD",$Z11="ENUM",$Z11="INCLUDE")',
+        "J": 'OR($Z11="END_REGFILE",LEFT($Z11,4)="RSVD",$Z11="ENUM",$Z11="INCLUDE",AND($A11="",$C11="",OR(LOWER(TRIM($D11))="rsvd",LOWER(TRIM($D11))="reserved",TRIM($D11)="-")))',
     }
     req_reset_acc = [
         f'UPPER(TRIM($F11))="{k.upper()}"'
@@ -278,51 +345,116 @@ def generate_block_template(
     }
     masks = {k: f"AND({active_gate},{v})" for k, v in raw_masks.items()}
     reqs = {k: f"AND({active_gate},{v})" for k, v in raw_reqs.items()}
+
     prio = 1
+    # Layer 1: Section comment banner (# / //)
+    prio = _add_cf_rule(
+        ws,
+        "A11:K1510",
+        'AND(COUNTA($A11:$K11)>0,OR(LEFT(TRIM($A11),1)="#",LEFT(TRIM($A11),2)="//"))',
+        prio,
+        fill=_SECTION_FILL,
+        font=_SECTION_FONT,
+        border=_SECTION_BORDER,
+        stop_if_true=True,
+    )
+    # Layer 2: 3-tier error / mask / required rules (before structural borders so red/amber 4-side borders stay intact)
     for col_l in ("B", "C", "D", "E", "F", "G", "H", "I", "J"):
         prio = _apply_3tier_cf(
             ws,
-            f"{col_l}11:{col_l}510",
+            f"{col_l}11:{col_l}1510",
             masks.get(col_l),
             reqs.get(col_l),
             f"{col_l}11",
             prio,
         )
+    # Layer 3: Structural row dividers (Border only, stopIfTrue=False; masked cells also receive top/bottom divider)
+    prio = _add_cf_rule(
+        ws,
+        "A11:K1510",
+        f'AND({active_gate},OR($A11<>"",$C11<>""))',
+        prio,
+        border=_GROUP_BORDER,
+        stop_if_true=False,
+    )
+    prio = _add_cf_rule(
+        ws,
+        "A11:K1510",
+        f'AND({active_gate},$A11="",$C11="")',
+        prio,
+        border=_CONT_BORDER,
+        stop_if_true=False,
+    )
+    # Layer 4: Pure font-color syntax highlighting on Kind (A) and Access (F) (no fill)
+    kind_colors = [
+        ('UPPER(TRIM($A11))="REG"', "0F172A"),
+        ('UPPER(TRIM($A11))="EXT_REG"', "0369A1"),
+        ('LEFT(UPPER(TRIM($A11)),4)="INTR"', "B45309"),
+        ('UPPER(TRIM($A11))="MEM"', "6D28D9"),
+        ('OR(LEFT(UPPER(TRIM($A11)),7)="REGFILE",UPPER(TRIM($A11))="EXT_REGFILE",UPPER(TRIM($A11))="END_REGFILE")', "0F766E"),
+        ('LEFT(UPPER(TRIM($A11)),4)="RSVD"', "64748B"),
+        ('OR(UPPER(TRIM($A11))="SIGNAL",UPPER(TRIM($A11))="ENUM",UPPER(TRIM($A11))="BIND",UPPER(TRIM($A11))="PROP",UPPER(TRIM($A11))="INCLUDE")', "0E7490"),
+    ]
+    for cond, fg in kind_colors:
+        prio = _font_color_rule(ws, "A11:A1510", f"AND({active_gate},{cond})", fg, prio)
+
+    access_colors = [
+        ('LEFT(UPPER(TRIM($F11)),2)="RW"', "15803D"),
+        ('LEFT(UPPER(TRIM($F11)),2)="RO"', "1D4ED8"),
+        ('OR(UPPER(TRIM($F11))="WO",UPPER(TRIM($F11))="W1P")', "C2410C"),
+        ('OR(UPPER(TRIM($F11))="W1C",UPPER(TRIM($F11))="W0C",UPPER(TRIM($F11))="W1S",LEFT(UPPER(TRIM($F11)),2)="RC")', "BE123C"),
+        ('LEFT(UPPER(TRIM($F11)),4)="CNT_"', "7E22CE"),
+    ]
+    for cond, fg in access_colors:
+        prio = _font_color_rule(ws, "F11:F1510", f"AND({active_gate},{cond})", fg, prio)
+
+    # Layer 5: New register / block first-row soft surface fill (Fill only, lowest priority)
+    prio = _add_cf_rule(
+        ws,
+        "A11:K1510",
+        f'AND({active_gate},OR($A11<>"",$C11<>""))',
+        prio,
+        fill=_GROUP_FILL,
+        stop_if_true=False,
+    )
 
     if with_examples:
         example_rows = [
+            ["# === Global Control & Shadow ==="],
             # Signals for shadow triggers
-            ["SIGNAL", "", "vsync_commit", "", "", "", "", "", "", "activehigh", "VSYNC 写缓冲提交触发脉冲"],
-            ["SIGNAL", "", "eof_latch", "", "", "", "", "", "", "activehigh", "EOF 读缓冲锁存触发脉冲"],
+            ["SIGNAL", "", "vsync_commit", "", "", "", "", "", "", "activehigh", "Commit buffered writes at VSYNC"],
+            ["SIGNAL", "", "eof_latch", "", "", "", "", "", "", "activehigh", "Capture a snapshot at end of frame"],
             # Normal REG with inline enum + W1P + RW_HWCLR
-            ["REG", "0x0000", "CTRL", "", "", "", "", "", "", "", "模块全局控制寄存器"],
-            ["", "", "", "enable", "[0]", "RW", "0", "", "", "", "全局使能"],
-            ["", "", "", "mode", "[2:1]", "RW", "0", "", "0:IDLE; 1:RUN; 2:BYPASS", "", "工作模式选择"],
-            ["", "", "", "soft_rst", "[3]", "W1P", "0", "", "", "", "软件复位脉冲"],
-            ["", "", "", "load_en", "[4]", "RW_HWCLR", "0", "", "", "", "配置加载请求（硬件清零）"],
-            ["", "", "", "rsvd", "[31:5]", "", "", "", "", "", "保留位"],
+            ["REG", "0x0000", "CTRL", "", "", "", "", "", "", "", "Global control"],
+            ["", "", "", "enable", "[0]", "RW", "0", "", "", "", "Enable image processing"],
+            ["", "", "", "mode", "[2:1]", "RW", "0", "", "0:IDLE; 1:RUN; 2:BYPASS", "", "Select the operating mode"],
+            ["", "", "", "soft_rst", "[3]", "W1P", "0", "", "", "", "Pulse the software reset"],
+            ["", "", "", "load_en", "[4]", "RW_HWCLR", "0", "", "", "", "Request a configuration update"],
+            ["", "", "", "rsvd", "[31:5]", "", "", "", "", "", "Reserved"],
             # Shadow W: fixed-point gain UDP
-            ["REG", "0x0004", "AWB_GAIN", "gain_r", "[15:0]", "RW", "0x0100", "W:vsync_commit", "", "intwidth=8; fracwidth=8; is_signed=false", "红色通道增益 U8.8"],
-            ["", "", "", "gain_b", "[31:16]", "RW", "0x0100", "", "", "intwidth=8; fracwidth=8; is_signed=false", "蓝色通道增益 U8.8"],
+            ["REG", "0x0004", "AWB_GAIN", "gain_r", "[15:0]", "RW", "0x0100", "W:vsync_commit", "", "intwidth=8; fracwidth=8; is_signed=false", "Red gain in unsigned Q8.8 format"],
+            ["", "", "", "gain_b", "[31:16]", "RW", "0x0100", "", "", "intwidth=8; fracwidth=8; is_signed=false", "Blue gain in unsigned Q8.8 format"],
             # Shadow R: RO status latch
-            ["REG", "0x0008", "FRAME_STAT", "sum_luma", "[31:0]", "RO_WE", "0", "R:eof_latch", "", "", "帧亮度累加值（EOF 锁存）"],
+            ["REG", "0x0008", "FRAME_STAT", "sum_luma", "[31:0]", "RO_WE", "0", "R:eof_latch", "", "", "Luminance sum at end of frame"],
             # Array register (dense 4-byte stride for C header compatibility)
-            ["REG", "0x0010", "CH_CFG[4]+=0x4", "weight", "[15:0]", "RW", "0x100", "", "", "", "多通道权重配置"],
+            ["REG", "0x0010", "CH_CFG[4]+=0x4", "weight", "[15:0]", "RW", "0x100", "", "", "", "Per-channel weight"],
             # 64-bit saturating counter (auto regwidth=64/accesswidth=32, R shadow for atomic read)
-            ["REG", "0x0040", "PKT_CNT", "cnt", "[63:0]", "CNT_RO", "0", "R", "", "regwidth=64; accesswidth=32; field:saturate", "64 位饱和数据包计数器"],
+            ["REG", "0x0040", "PKT_CNT", "cnt", "[63:0]", "CNT_RO", "0", "R", "", "regwidth=64; accesswidth=32; field:saturate", "64-bit saturating packet counter"],
+            ["# === Interrupts ==="],
             # Mixed INTR groups
-            ["INTR(raw,en)", "0x0060", "ERR_INTR", "ovf_err", "[0]", "POS", "", "", "", "", "FIFO 溢出中断"],
-            ["INTR(raw,en,force)", "0x0070", "WARN_INTR", "crc_warn", "[0]", "LEVEL", "", "", "", "", "CRC 告警中断"],
-            ["INTR(raw,en,stat,force)", "0x0080", "IRQ_TOP", "frame_done", "[0]", "POS", "", "", "", "", "帧完成中断"],
-            ["", "", "", "line_done", "[1]", "NEG", "", "", "", "", "行完成中断"],
+            ["INTR(raw,en)", "0x0060", "ERR_INTR", "ovf_err", "[0]", "POS", "", "", "", "", "FIFO overflow"],
+            ["INTR(raw,en,force)", "0x0070", "WARN_INTR", "crc_warn", "[0]", "LEVEL", "", "", "", "", "CRC warning"],
+            ["INTR(raw,en,stat,force)", "0x0080", "IRQ_TOP", "frame_done", "[0]", "POS", "", "", "", "", "Frame complete"],
+            ["", "", "", "line_done", "[1]", "NEG", "", "", "", "", "Line complete"],
+            ["# === External Interface & Memory ==="],
             # External reg (FIFO) - Reset blank (relaxed policy for EXT_REG)
-            ["EXT_REG", "0x00A0", "CMD_FIFO", "data", "[31:0]", "WO", "", "", "", "", "命令 FIFO 写端口"],
+            ["EXT_REG", "0x00A0", "CMD_FIFO", "data", "[31:0]", "WO", "", "", "", "", "Command FIFO write port"],
             # RSVD(razwi)
-            ["RSVD(razwi)", "0x00B0", "RSVD_GAP", "", "0x10", "", "", "", "", "", "RAZ/WI 保留空洞"],
+            ["RSVD(razwi)", "0x00B0", "RSVD_GAP", "", "0x10", "", "", "", "", "", "Read zero and ignore writes"],
             # External MEM (SRAM)
-            ["MEM", "0x0400", "GAMMA_LUT[256]", "", "32", "RW", "", "", "", "", "256x32 Gamma 查找表 SRAM"],
+            ["MEM", "0x0400", "GAMMA_LUT[256]", "", "32", "RW", "", "", "", "", "Gamma lookup table, 256 x 32 bits"],
             # BIND example
-            ["BIND", "", "", "", "", "", "", "", "", "CTRL.load_en->hwclr = vsync_commit;", "VSYNC 到来时自动清零 load_en"],
+            ["BIND", "", "", "", "", "", "", "", "", "CTRL.load_en->hwclr = vsync_commit;", "Clear load_en on the next VSYNC"],
         ]
         for offset_r, row_vals in enumerate(example_rows):
             r = 11 + offset_r
@@ -330,7 +462,7 @@ def generate_block_template(
                 if val != "":
                     ws.cell(r, c, val)
 
-    return _save_workbook_atomic(wb, out, overwrite=overwrite)
+    return save_workbook_atomic(wb, out, overwrite=overwrite)
 
 
 def generate_map_template(
@@ -351,6 +483,9 @@ def generate_map_template(
     ws = wb.active
     ws.title = "Sheet1"
 
+    # Visible Tab 2: Quick Reference Guide
+    add_guide_sheet(wb, load_access_map(), is_block=False)
+
     dd = wb.create_sheet("_dropdowns")
     dd.sheet_state = "hidden"
     _register_dropdown_list(wb, dd, 1, "DV_MAP_TYPE", ["map"])
@@ -359,46 +494,63 @@ def generate_map_template(
     _register_dropdown_list(wb, dd, 4, "DV_EMPTY", [""])
 
     meta_rows = [
-        ("@type", "map", "固定值 map"),
-        ("@module", stem, "顶层或子系统 addrmap 名称"),
-        ("@desc", f"{stem} address map", "顶层说明文本（显示在 HTML 首页）"),
+        ("@type", "map", "Address map sheet"),
+        ("@module", stem, "Top or subsystem identifier"),
+        ("@desc", f"{stem} address map", "Description in HTML output"),
     ]
-    for idx, (k, v, d) in enumerate(meta_rows, start=1):
-        ck = ws.cell(idx, 1, k)
-        ck.fill = _META_KEY_FILL
-        ck.font = _META_KEY_FONT
-        ws.cell(idx, 2, v)
-        ws.cell(idx, 3, d)
+    layout_sheet(ws, meta_rows)
 
-    hdr_row = 5
-    for col_i, col_name in enumerate(MAP_CANONICAL_COLS, start=1):
-        cell = ws.cell(hdr_row, col_i, col_name)
-        cell.fill = _HDR_FILL
-        cell.font = _HDR_FONT
-        cell.alignment = Alignment(horizontal="center", vertical="center")
-
-    widths = [14, 22, 16, 14, 14, 34, 24, 40]
-    for col_i, w in enumerate(widths, start=1):
-        ws.column_dimensions[get_column_letter(col_i)].width = w
-
-    ws.freeze_panes = "A6"
-
-    def add_dv(sqref: str, formula1: str, err_style: str = "stop") -> None:
+    def add_dv(
+        sqref: str,
+        formula1: str,
+        err_style: str = "stop",
+        *,
+        prompt_title: str | None = None,
+        prompt: str | None = None,
+    ) -> None:
         dv = DataValidation(
             type="list",
             formula1=formula1,
             allow_blank=True,
             errorStyle=err_style,
             showErrorMessage=True,
+            showInputMessage=bool(prompt),
+            promptTitle=prompt_title,
+            prompt=prompt,
         )
         ws.add_data_validation(dv)
         dv.add(sqref)
 
     add_dv("B1", "=DV_MAP_TYPE", "stop")
-    add_dv("A6:A505", "=DV_MAP_KIND", "stop")
-    add_dv("E6:E505", '=IF(UPPER(TRIM($A6))="SUBMAP",DV_SRC_TYPE,DV_EMPTY)', "stop")
+    add_dv(
+        "A6:A505",
+        "=DV_MAP_KIND",
+        "stop",
+        prompt_title="Kind",
+        prompt="SUBMAP (child IP/Map), MEM (SRAM window), or RSVD (reserved hole).",
+    )
+    add_dv(
+        "E6:E505",
+        '=IF(UPPER(TRIM($A6))="SUBMAP",DV_SRC_TYPE,DV_EMPTY)',
+        "stop",
+        prompt_title="SourceType",
+        prompt="AUTO detects by extension, or explicitly choose XLSX / RDL / IPXACT / RAL.",
+    )
 
     prio = 1
+    map_active = 'COUNTA($A6:$H6)>0,LEFT(TRIM($A6),1)<>"#",LEFT(TRIM($A6),2)<>"//"'
+    # Layer 1: Section comment banner (# / //)
+    prio = _add_cf_rule(
+        ws,
+        "A6:H505",
+        'AND(COUNTA($A6:$H6)>0,OR(LEFT(TRIM($A6),1)="#",LEFT(TRIM($A6),2)="//"))',
+        prio,
+        fill=_SECTION_FILL,
+        font=_SECTION_FONT,
+        border=_SECTION_BORDER,
+        stop_if_true=True,
+    )
+    # Layer 2: 3-tier error / mask / required rules (before structural borders so red/amber 4-side borders stay intact)
     prio = _apply_3tier_cf(ws, "A6:A505", None, 'COUNTA($B6:$H6)>0', "A6", prio)
     for col_l in ("E", "F", "G"):
         mask_f = 'OR(UPPER(TRIM($A6))="RSVD",UPPER(TRIM($A6))="MEM")'
@@ -415,13 +567,31 @@ def generate_map_template(
             f"{col_l}6",
             prio,
         )
+    # Layer 3: Active row bottom divider (Border only)
+    prio = _add_cf_rule(
+        ws,
+        "A6:H505",
+        f"AND({map_active})",
+        prio,
+        border=_CONT_BORDER,
+        stop_if_true=False,
+    )
+    # Layer 4: Pure font-color syntax highlighting on Map Kind (A)
+    for cond, fg in (
+        ('UPPER(TRIM($A6))="SUBMAP"', "1D4ED8"),
+        ('UPPER(TRIM($A6))="MEM"', "6D28D9"),
+        ('UPPER(TRIM($A6))="RSVD"', "64748B"),
+    ):
+        prio = _font_color_rule(ws, "A6:A505", f"AND({map_active},{cond})", fg, prio)
 
     if with_examples:
         ex = [
-            ["SUBMAP", "u_isp_subsys", "0x4000_0000", "1M", "AUTO", "./isp/isp_subsys.xlsx", "", "ISP 子系统"],
-            ["SUBMAP", "u_uart[4]+=0x1000", "0x4010_0000", "16K", "AUTO", "./uart/uart.xlsx", "", "4 路 UART"],
-            ["MEM", "u_sram", "0x4020_0000", "64K", "", "", "", "片上共享 SRAM"],
-            ["RSVD", "u_rsvd_hole", "0x4030_0000", "64K", "", "", "", "预留扩展空间"],
+            ["# === Subsystems & Peripherals ==="],
+            ["SUBMAP", "u_isp_subsys", "0x4000_0000", "1M", "AUTO", "./isp/isp_subsys.xlsx", "", "Image processing subsystem"],
+            ["SUBMAP", "u_uart[4]+=0x1000", "0x4010_0000", "16K", "AUTO", "./uart/uart.xlsx", "", "Four UART instances"],
+            ["# === Memory & Reserved ==="],
+            ["MEM", "u_sram", "0x4020_0000", "64K", "", "", "", "Shared on-chip SRAM"],
+            ["RSVD", "u_rsvd_hole", "0x4030_0000", "64K", "", "", "", "Reserved for future use"],
         ]
         for offset_r, row_vals in enumerate(ex):
             r = 6 + offset_r
@@ -429,4 +599,4 @@ def generate_map_template(
                 if val != "":
                     ws.cell(r, c, val)
 
-    return _save_workbook_atomic(wb, out, overwrite=overwrite)
+    return save_workbook_atomic(wb, out, overwrite=overwrite)

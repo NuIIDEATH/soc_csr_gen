@@ -2,10 +2,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import openpyxl
-
+from csr_gen.loader import load_workbook_checked
 from csr_gen.map_runner import run_map_doc
-from csr_gen.template_gen import generate_block_template, generate_map_template
+from csr_gen.template_gen import generate_block_template, generate_map_template, save_workbook_atomic
 
 
 def _write_ipxact_xml(path: Path, map_name: str, reg_name: str, ns: str = "ipxact") -> Path:
@@ -51,7 +50,7 @@ def _write_ipxact_xml(path: Path, map_name: str, reg_name: str, ns: str = "ipxac
 
 def _make_simple_block(path: Path, module_name: str, extra_reg: bool = False) -> Path:
     generate_block_template(path, module_name=module_name)
-    wb = openpyxl.load_workbook(path)
+    wb = load_workbook_checked(path)
     ws = wb["Sheet1"]
     ws.cell(11, 1, "REG")
     ws.cell(11, 2, "0x0")
@@ -68,20 +67,20 @@ def _make_simple_block(path: Path, module_name: str, extra_reg: bool = False) ->
         ws.cell(12, 5, "[31:0]")
         ws.cell(12, 6, "RW")
         ws.cell(12, 7, "0")
-    wb.save(path)
+    save_workbook_atomic(wb, path, overwrite=True)
     return path
 
 
 def _make_map(path: Path, module_name: str, rows: list[list[str]]) -> Path:
     generate_map_template(path, module_name=module_name)
-    wb = openpyxl.load_workbook(path)
+    wb = load_workbook_checked(path)
     ws = wb["Sheet1"]
     for i, vals in enumerate(rows):
         r = 6 + i
         for c, v in enumerate(vals, start=1):
             if v != "":
                 ws.cell(r, c, v)
-    wb.save(path)
+    save_workbook_atomic(wb, path, overwrite=True)
     return path
 
 
@@ -118,7 +117,9 @@ def test_recursive_map_with_colliding_ipxact(tmp_path: Path):
     out_dir = tmp_path / "doc_out"
     code, bag = run_map_doc(soc_map, out_dir, targets=["html", "summary", "rdl"])
     assert code == 0, f"Unexpected exit {code}:\n{bag.format_text(color=False)}"
-    assert (out_dir / "html" / "index.html").exists()
+    page = out_dir / "html/index.html"
+    assert list(page.parent.iterdir()) == [page]
+    assert "csrReadAsset" in page.read_text(encoding="utf-8")
     md = (out_dir / "soc_top_addr_map.md").read_text(encoding="utf-8")
     csv_text = (out_dir / "soc_top_addr_map.csv").read_text(encoding="utf-8")
     assert "u_isp_subsys.u_awb" in md
@@ -172,7 +173,7 @@ def test_map_cycle_overflow_overlap_and_import_chain(tmp_path: Path):
     # 4. Child Block error carries import_chain
     bad_blk = tmp_path / "bad_blk.xlsx"
     generate_block_template(bad_blk, module_name="bad_blk")
-    wb = openpyxl.load_workbook(bad_blk)
+    wb = load_workbook_checked(bad_blk)
     ws = wb["Sheet1"]
     ws.cell(11, 1, "REG")
     ws.cell(11, 2, "0x0")
@@ -181,7 +182,7 @@ def test_map_cycle_overflow_overlap_and_import_chain(tmp_path: Path):
     ws.cell(11, 5, "[0]")
     ws.cell(11, 6, "RW")
     ws.cell(11, 7, "0")
-    wb.save(bad_blk)
+    save_workbook_atomic(wb, bad_blk, overwrite=True)
     parent = _make_map(
         tmp_path / "parent.xlsx",
         "parent_map",
@@ -236,11 +237,11 @@ def test_audit2_map_overflow_child_overlap_non4b_and_unknown_header(tmp_path: Pa
             ["MEM", "u_marr[2]+=0x8", "0x10", "0x10", "", "", "", "2x8B mem"],
         ],
     )
-    wbm = openpyxl.load_workbook(m_misc)
+    wbm = load_workbook_checked(m_misc)
     wsm = wbm["Sheet1"]
     wsm.cell(4, 1, "@descc")
     wsm.cell(4, 2, "typo")
-    wbm.save(m_misc)
+    save_workbook_atomic(wbm, m_misc, overwrite=True)
     c_m, b_m = run_map_doc(m_misc, tmp_path / "o_misc", targets=["rdl", "summary"])
     assert c_m == 0, b_m.format_text(color=False)
     assert any(d.code == "W001_UNKNOWN_COL" and "@descc" in d.message for d in b_m.warnings)

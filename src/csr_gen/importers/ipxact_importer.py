@@ -185,12 +185,22 @@ def prepare_ipxact_xml(
                 target_mm = sole_mm
         if target_mm is None:
             names_str = ", ".join(nm for _, nm in candidates)
+            hint_str = f"可选 memoryMap: {names_str}。"
+            if len(candidates) == 1:
+                ab_names = [
+                    (_find_child_text(ch, "name") or "")
+                    for ch in candidates[0][0]
+                    if _local_tag(ch.tag) == "addressBlock"
+                ]
+                ab_names = [n for n in ab_names if n]
+                if ab_names:
+                    hint_str = f"可选 memoryMap: {names_str}；可选 addressBlock: {', '.join(ab_names)}。"
             bag.error(
                 "E502_IMPORT_FAILED",
                 loc,
                 f"IP-XACT '{src.name}' 中未找到指定的 memoryMap '{top_name}'。",
                 raw_value=top_name,
-                hint=f"可选 memoryMap: {names_str}。",
+                hint=hint_str,
                 import_chain=import_chain,
             )
             return None

@@ -1,0 +1,53 @@
+{
+  "top": "soc",
+  "compile_order": [
+    {
+      "source_type": "XLSX_BLOCK",
+      "top_name": "vision",
+      "source": "inputs/vision.xlsx",
+      "rdl_file": "vision.rdl"
+    },
+    {
+      "source_type": "XLSX_BLOCK",
+      "top_name": "access_demo",
+      "source": "inputs/access_demo.xlsx",
+      "rdl_file": "access_demo.rdl"
+    },
+    {
+      "source_type": "XLSX_BLOCK",
+      "top_name": "channels",
+      "source": "inputs/channels.xlsx",
+      "rdl_file": "channels.rdl"
+    },
+    {
+      "source_type": "RDL",
+      "top_name": "uart",
+      "source": "inputs/uart.rdl",
+      "rdl_file": "uart.rdl"
+    },
+    {
+      "source_type": "IPXACT",
+      "top_name": "gpio_a5f8d6__gpio_a5f8d6",
+      "source": "inputs/gpio.xml",
+      "ipxact_file": "gpio_a5f8d6.xml"
+    },
+    {
+      "source_type": "RAL",
+      "top_name": "timer_pkg__timer_block__apb",
+      "source": "inputs/ral/files.f",
+      "rdl_file": "timer_pkg__timer_block__apb.rdl"
+    },
+    {
+      "source_type": "XLSX_MAP",
+      "top_name": "peripherals",
+      "source": "inputs/peripherals.xlsx",
+      "rdl_file": "peripherals.rdl"
+    },
+    {
+      "source_type": "TOP_MAP",
+      "top_name": "soc",
+      "source": "inputs/soc.xlsx",
+      "rdl_file": "soc.rdl"
+    }
+  ]
+}

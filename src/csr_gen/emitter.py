@@ -118,6 +118,9 @@ def _render_field(fn: FieldNode, indent: str) -> list[str]:
     for k, v in fn.rdl_props.items():
         if k in _SKIP_FIELD_PROPS:
             continue
+        if v is True and k in ("intr", "posedge intr", "negedge intr", "bothedge intr", "nonsticky intr"):
+            lines.append(f"{fi}{k};")
+            continue
         lines.append(_fmt_prop_line(k, v, fi))
     if fn.intr_mod:
         lines.append(f"{fi}{fn.intr_mod};")

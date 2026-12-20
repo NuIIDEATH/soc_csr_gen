@@ -1,0 +1,32 @@
+// @src: inputs/peripherals.xlsx|Sheet1|2|B|addrmap peripherals
+addrmap peripherals {
+    name = "peripherals";
+
+    desc = "peripherals address map";
+
+
+    // @src: inputs/peripherals.xlsx|Sheet1|6|B|u_uart
+
+    uart u_uart[2] @ 0x0 += 0x1000;
+
+    u_uart->desc = "Two UART instances";
+
+
+
+    // @src: inputs/peripherals.xlsx|Sheet1|7|B|u_gpio
+
+    gpio_a5f8d6__gpio_a5f8d6 u_gpio @ 0x2000;
+
+    u_gpio->desc = "LED control";
+
+
+
+    // @src: inputs/peripherals.xlsx|Sheet1|8|B|u_timer
+
+    timer_pkg__timer_block__apb u_timer @ 0x3000;
+
+    u_timer->desc = "Dual-channel timer";
+
+
+
+};

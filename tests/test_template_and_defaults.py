@@ -2,21 +2,19 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import openpyxl
-
 from csr_gen.block_parser import parse_block_sheet
 from csr_gen.config import load_access_map
 from csr_gen.diagnostics import DiagnosticBag
 from csr_gen.expander import expand_block
-from csr_gen.loader import load_sheet
-from csr_gen.template_gen import generate_block_template, generate_map_template
+from csr_gen.loader import load_sheet, load_workbook_checked
+from csr_gen.template_gen import generate_block_template, generate_map_template, save_workbook_atomic
 from csr_gen.validator import validate_block
 
 
 def test_block_template_structure(tmp_path: Path):
     xlsx = tmp_path / "tpl_block.xlsx"
     generate_block_template(xlsx)
-    wb = openpyxl.load_workbook(xlsx)
+    wb = load_workbook_checked(xlsx)
     assert "_dropdowns" in wb.sheetnames
     assert wb["_dropdowns"].sheet_state == "hidden"
 
@@ -50,8 +48,10 @@ def test_block_template_structure(tmp_path: Path):
 
     priorities = [r.priority for cf in ws.conditional_formatting for r in cf.rules]
     assert len(priorities) > 15
-    assert priorities == sorted(priorities)
     assert len(set(priorities)) == len(priorities)
+    for cf in ws.conditional_formatting:
+        cf_prios = [r.priority for r in cf.rules]
+        assert cf_prios == sorted(cf_prios), f"Unsorted priorities within {cf.sqref}: {cf_prios}"
 
     # Verify non-empty gate COUNTA($A11:$K11)>0, EXT_REGFILE coverage, and red < gray < yellow priority per column
     col_rules: dict[str, list[tuple[int, str]]] = {}
@@ -69,10 +69,10 @@ def test_block_template_structure(tmp_path: Path):
     for sq, items in col_rules.items():
         items_sorted = sorted(items, key=lambda x: x[0])
         colors = [c for _, c in items_sorted]
-        if "FEE2E2" in colors and "E5E7EB" in colors:
-            assert colors.index("FEE2E2") < colors.index("E5E7EB"), f"Bad order in {sq}: {colors}"
-        if "E5E7EB" in colors and "FEF9C3" in colors:
-            assert colors.index("E5E7EB") < colors.index("FEF9C3"), f"Bad order in {sq}: {colors}"
+        if "FEF2F2" in colors and "F7F8FA" in colors:
+            assert colors.index("FEF2F2") < colors.index("F7F8FA"), f"Bad order in {sq}: {colors}"
+        if "F7F8FA" in colors and "FFFBEB" in colors:
+            assert colors.index("F7F8FA") < colors.index("FFFBEB"), f"Bad order in {sq}: {colors}"
 
 
 def test_map_template_structure(tmp_path: Path):
@@ -80,7 +80,7 @@ def test_map_template_structure(tmp_path: Path):
 
     xlsx = tmp_path / "tpl_map.xlsx"
     generate_map_template(xlsx)
-    wb = openpyxl.load_workbook(xlsx)
+    wb = load_workbook_checked(xlsx)
     assert wb["_dropdowns"].sheet_state == "hidden"
     for dn_name in ("DV_MAP_TYPE", "DV_MAP_KIND", "DV_SRC_TYPE", "DV_EMPTY"):
         assert dn_name in wb.defined_names
@@ -102,7 +102,7 @@ def test_map_template_structure(tmp_path: Path):
     ws.cell(7, 1, "RSVD")
     ws.cell(7, 2, "u_hole")
     ws.cell(7, 4, "4K")
-    wb.save(xlsx)
+    save_workbook_atomic(wb, xlsx, overwrite=True)
 
     bag = DiagnosticBag()
     sheet = load_sheet(xlsx, bag)
@@ -118,7 +118,7 @@ def test_map_template_structure(tmp_path: Path):
 def test_defaults_and_masked_cell_warning(tmp_path: Path):
     xlsx = tmp_path / "minimal.xlsx"
     generate_block_template(xlsx)
-    wb = openpyxl.load_workbook(xlsx)
+    wb = load_workbook_checked(xlsx)
     ws = wb["Sheet1"]
     # Leave defaults in header, add minimal entries + masked cell misuse
     ws.cell(11, 1, "")  # blank Kind -> REG
@@ -147,7 +147,7 @@ def test_defaults_and_masked_cell_warning(tmp_path: Path):
         ws.cell(hr, 1, "")
         ws.cell(hr, 2, "")
         ws.cell(hr, 3, "")
-    wb.save(xlsx)
+    save_workbook_atomic(wb, xlsx, overwrite=True)
 
     cfg = load_access_map()
     bag = DiagnosticBag()
@@ -171,3 +171,45 @@ def test_defaults_and_masked_cell_warning(tmp_path: Path):
     codes = {d.code for d in bag.warnings}
     assert "W002_IGNORED_MASKED_CELL" in codes
     assert "W003_SIGNAL_DEFAULT_POLARITY" in codes
+
+
+def test_modern_template_layout_guide_and_styles(tmp_path):
+    import re
+
+    zh = re.compile(r"[\u4e00-\u9fff]")
+    for gen, header, count in ((generate_block_template, 10, 11), (generate_map_template, 5, 8)):
+        for demo in (False, True):
+            path = tmp_path / f"sheet_{header}_{demo}.xlsx"
+            wb = load_workbook_checked(gen(path, with_examples=demo))
+            assert "Guide" in wb.sheetnames
+            assert wb["Guide"].sheet_state == "visible"
+            ws = wb["Sheet1"]
+            assert not ws.sheet_view.showGridLines
+            assert ws.sheet_view.zoomScale == 100
+            # Comments ONLY on main column header row (Kind/Offset/...)
+            for col in range(1, count + 1):
+                assert ws.cell(header, col).comment is not None
+            for row in range(1, ws.max_row + 1):
+                if row == header:
+                    continue
+                assert all(ws.cell(row, col).comment is None for col in range(1, count + 1))
+            # Zero Chinese characters across all visible sheets and comments
+            for sheet in (ws, wb["Guide"]):
+                for row in sheet.iter_rows():
+                    for cell in row:
+                        if isinstance(cell.value, str):
+                            assert not zh.search(cell.value), f"Chinese in {sheet.title}!{cell.coordinate}: {cell.value}"
+                        if cell.comment is not None:
+                            assert not zh.search(cell.comment.text), f"Chinese comment in {sheet.title}!{cell.coordinate}"
+            for col in range(1, count + 1):
+                assert ws.cell(header, col).font.name == "Segoe UI"
+                assert ws.cell(header + 1, col).font.name in {"Segoe UI", "Consolas"}
+                assert ws.cell(header + 1, col).number_format == "@"
+            # Live overview formulas & clean LEGEND (no quick syntax tips clutter)
+            if header == 10:
+                assert ws["H1"].value == "OVERVIEW"
+                assert str(ws["I2"].value).startswith("=COUNTIF(")
+                assert ws["J1"].value == "LEGEND"
+                assert ws["J6"].value is None
+            else:
+                assert str(ws["G1"].value).startswith("=COUNTIF(")

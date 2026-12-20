@@ -53,6 +53,7 @@ REG_PROP_WHITELIST = frozenset(
 
 _RAW_ONLY_INTR_PROPS = frozenset({"precedence", "sticky"})
 _STORAGE_ONLY_PROPS = frozenset({"resetsignal", "paritycheck", "hwclr", "hwset", "we", "wel", "singlepulse"})
+_INTR_MOD_PROPS = frozenset({"intr", "posedge intr", "negedge intr", "bothedge intr", "nonsticky intr"})
 
 
 def _parse_reset_prop(raw: str) -> tuple[int | None, int | None]:
@@ -113,6 +114,8 @@ def _route_props(
             continue
         if k.startswith("reg:"):
             rk = k[4:]
+            if field is not None or f"prop:{rk}" not in reg.cell_locs:
+                reg.cell_locs[f"prop:{rk}"] = err_loc
             if op == "unset":
                 reg.rdl_props.pop(rk, None)
                 reg.unset_props.add(rk)
@@ -148,6 +151,8 @@ def _route_props(
                 field.rdl_props[fk] = v
                 field.unset_props.discard(fk)
         elif k in REG_PROP_WHITELIST:
+            if field is not None or f"prop:{k}" not in reg.cell_locs:
+                reg.cell_locs[f"prop:{k}"] = err_loc
             if op == "unset":
                 reg.rdl_props.pop(k, None)
                 reg.unset_props.add(k)
@@ -303,18 +308,22 @@ def _expand_intr(
         except ValueError:
             bag.error(
                 "E012_BAD_SYNTAX",
-                ig.cell_locs.get("props", ig.loc),
+                ig.cell_locs.get(f"prop:{key}", ig.cell_locs.get("props", ig.loc)),
                 f"INTR '{ig.name}' 的 {key} 必须是整数。",
                 raw_value=str(value),
             )
             return None
+
+    def _valid_pow2_width(w: int | None) -> bool:
+        return w is not None and w >= 8 and (w & (w - 1)) == 0
 
     explicit_rw = width_prop("regwidth")
     explicit_aw = width_prop("accesswidth")
 
     max_msb = max((ev.msb for ev in ig.events), default=0)
     inferred_wide = False
-    if explicit_rw is not None and explicit_rw >= 8:
+    if _valid_pow2_width(explicit_rw):
+        assert explicit_rw is not None
         eff_reg_bits = explicit_rw
     elif max_msb >= default_regwidth:
         eff_reg_bits = max(64, _next_pow2(max_msb + 1))
@@ -339,7 +348,7 @@ def _expand_intr(
             f"INTR '{ig.name}' 自定义 stride (0x{ig.stride:X}) 小于单寄存器字节大小 (0x{eff_reg_bytes:X})。",
             hint=f"请将 stride 调整为 >= 0x{eff_reg_bytes:X}。",
         )
-    eff_aw_bits = explicit_aw if (explicit_aw is not None and explicit_aw >= 8) else default_regwidth
+    eff_aw_bits = explicit_aw if _valid_pow2_width(explicit_aw) else default_regwidth
     eff_aw_bytes = max(1, min(eff_aw_bits, eff_reg_bits) // 8)
     if ig.stride is not None and ig.stride % eff_aw_bytes != 0:
         bag.error(
@@ -375,8 +384,11 @@ def _expand_intr(
             unset_props=set(group.unset_props),
             desc=f"{ig.desc} ({comp})" if ig.desc else f"{ig.name} {comp} register",
         )
-        # Pop reg-level resetsignal (if written on fieldless INTR first row) to push down to storage fields
+        # Pop reg-level resetsignal / paritycheck (if written on fieldless INTR first row) to push down to storage fields
         group_rst_sig = reg.rdl_props.pop("resetsignal", None)
+        group_parity = reg.rdl_props.pop("paritycheck", None)
+        group_parity_unset = "paritycheck" in reg.unset_props
+        reg.unset_props.discard("paritycheck")
 
         for ev in ig.events:
             if ev.is_reserved:
@@ -440,8 +452,16 @@ def _expand_intr(
             event_ops = []
             if isinstance(group_rst_sig, str) and group_rst_sig and not is_non_storage:
                 event_ops.append(("set", "resetsignal", group_rst_sig))
+            if not is_non_storage:
+                if group_parity is not None:
+                    event_ops.append(("set", "paritycheck", group_parity))
+                elif group_parity_unset:
+                    event_ops.append(("unset", "paritycheck", None))
             for op, pk, pv in ev.raw_prop_ops:
                 bare = _strip_prefix(pk, ("field:", "reg:"))
+                # Pulse generators require zero reset. Combinational views have no storage.
+                if bare == "reset" and (is_non_storage or comp in ("force", "clr")):
+                    continue
                 if bare == "nonsticky":
                     if comp == "raw":
                         bag.error(
@@ -465,13 +485,15 @@ def _expand_intr(
                 msb=ev.msb,
                 lsb=ev.lsb,
                 access=ev.access,
-                reset_raw=None if reset_val is None else str(reset_val),
+                reset_raw=ev.reset_raw if (ev.reset_raw and reset_val == ev.reset_val) else (None if reset_val is None else str(reset_val)),
                 reset_val=reset_val,
                 rdl_props=props,
                 intr_mod=intr_mod if comp == "raw" else None,
                 desc=ev.desc,
                 origin="intr",
             )
+            if is_non_storage:
+                fn.unset_props.add("paritycheck")
             if event_ops:
                 _route_props(
                     {}, set(), reg, fn, raw_ops=event_ops,
@@ -752,12 +774,36 @@ def _expand_scope(
                     bag=bag,
                     loc=item.cell_locs.get("props", item.loc),
                 )
-            # If fieldless first row had `resetsignal`, push down to fields
+            # If fieldless first row had `resetsignal` or `paritycheck`, push down to fields
             reg_rst_sig = item.rdl_props.pop("resetsignal", None)
             if isinstance(reg_rst_sig, str) and reg_rst_sig:
                 for fn in item.fields:
-                    if not fn.is_reserved and "resetsignal" not in fn.raw_props and "resetsignal" not in fn.raw_unset:
-                        fn.rdl_props.setdefault("resetsignal", reg_rst_sig)
+                    if fn.is_reserved or "resetsignal" in fn.raw_props or "resetsignal" in fn.raw_unset:
+                        continue
+                    acc_spec_rst = cfg.field_access.get(fn.access.upper())
+                    if acc_spec_rst is not None and acc_spec_rst.reset_policy == "forbidden":
+                        continue
+                    fn.rdl_props.setdefault("resetsignal", reg_rst_sig)
+            reg_parity = item.rdl_props.pop("paritycheck", None)
+            reg_parity_unset = "paritycheck" in item.unset_props
+            item.unset_props.discard("paritycheck")
+            if reg_parity is not None or reg_parity_unset:
+                for fn in item.fields:
+                    if fn.is_reserved:
+                        continue
+                    has_explicit = any(
+                        _strip_prefix(pk, ("field:", "reg:")) == "paritycheck" for _, pk, _ in fn.raw_prop_ops
+                    ) or "paritycheck" in fn.raw_props or "paritycheck" in fn.raw_unset
+                    if has_explicit:
+                        continue
+                    if reg_parity is not None:
+                        if reg_parity is True:
+                            acc_spec_p = cfg.field_access.get(fn.access.upper())
+                            if acc_spec_p is not None and acc_spec_p.reset_policy == "forbidden":
+                                continue
+                        fn.rdl_props.setdefault("paritycheck", reg_parity)
+                    elif reg_parity_unset:
+                        fn.unset_props.add("paritycheck")
 
             # Apply Shadow props (keep buffer_writes/buffer_reads on reg; lift triggers to BindNode)
             if item.shadow is not None:
@@ -791,6 +837,13 @@ def _expand_scope(
                         bag=bag,
                         loc=fn.cell_locs.get("props", fn.loc),
                     )
+
+                # Normalize standalone interrupt modifiers written in RDL_Props -> fn.intr_mod
+                for intr_k in list(fn.rdl_props):
+                    if intr_k in _INTR_MOD_PROPS:
+                        intr_v = fn.rdl_props.pop(intr_k)
+                        if intr_v is True:
+                            fn.intr_mod = intr_k
 
                 # H06 & M06: sync reset, encode, paritycheck overrides/unsets
                 if "reset" in fn.unset_props:
@@ -859,6 +912,30 @@ def _expand_scope(
                         )
                         fn.enum_ref = None
 
+            # 1.6: Auto-enable buffer_writes/buffer_reads if trigger explicitly set without disabling buffer
+            wbuf_explicit_off = (item.rdl_props.get("buffer_writes") is False) or ("buffer_writes" in item.unset_props)
+            rbuf_explicit_off = (item.rdl_props.get("buffer_reads") is False) or ("buffer_reads" in item.unset_props)
+            if "wbuffer_trigger" in item.rdl_props:
+                if wbuf_explicit_off:
+                    bag.warn(
+                        "W108_SHADOW_TRIGGER_IGNORED",
+                        item.cell_locs.get("prop:wbuffer_trigger", item.cell_locs.get("props", item.loc)),
+                        f"寄存器 '{item.name}' 显式关闭了 buffer_writes，wbuffer_trigger 将被忽略。",
+                        raw_value=str(item.rdl_props["wbuffer_trigger"]),
+                    )
+                else:
+                    item.rdl_props.setdefault("buffer_writes", True)
+            if "rbuffer_trigger" in item.rdl_props:
+                if rbuf_explicit_off:
+                    bag.warn(
+                        "W108_SHADOW_TRIGGER_IGNORED",
+                        item.cell_locs.get("prop:rbuffer_trigger", item.cell_locs.get("props", item.loc)),
+                        f"寄存器 '{item.name}' 显式关闭了 buffer_reads，rbuffer_trigger 将被忽略。",
+                        raw_value=str(item.rdl_props["rbuffer_trigger"]),
+                    )
+                else:
+                    item.rdl_props.setdefault("buffer_reads", True)
+
             # Apply reg-level unset
             for k in list(item.unset_props):
                 item.rdl_props.pop(k, None)
@@ -883,27 +960,31 @@ def _expand_scope(
 
             # Lift wbuffer_trigger / rbuffer_trigger (from Shadow or RDL_Props) to BindNode
             w_trig = item.rdl_props.pop("wbuffer_trigger", None)
+            w_trig_loc = item.cell_locs.get("prop:wbuffer_trigger", item.cell_locs.get("shadow", item.loc))
             if w_trig is None and wbuf_active and item.shadow is not None and "wbuffer_trigger" not in item.unset_props:
                 w_trig = item.shadow.write_trigger
+                w_trig_loc = item.cell_locs.get("shadow", item.loc)
             if isinstance(w_trig, str) and w_trig:
                 item.lifted_wbuffer_trigger = w_trig
                 route_dynamic_bind(
                     w_trig,
                     f"{item.name}->wbuffer_trigger",
                     w_trig,
-                    item.cell_locs.get("shadow", item.loc),
+                    w_trig_loc,
                 )
 
             r_trig = item.rdl_props.pop("rbuffer_trigger", None)
+            r_trig_loc = item.cell_locs.get("prop:rbuffer_trigger", item.cell_locs.get("shadow", item.loc))
             if r_trig is None and rbuf_active and item.shadow is not None and "rbuffer_trigger" not in item.unset_props:
                 r_trig = item.shadow.read_trigger
+                r_trig_loc = item.cell_locs.get("shadow", item.loc)
             if isinstance(r_trig, str) and r_trig:
                 item.lifted_rbuffer_trigger = r_trig
                 route_dynamic_bind(
                     r_trig,
                     f"{item.name}->rbuffer_trigger",
                     r_trig,
-                    item.cell_locs.get("shadow", item.loc),
+                    r_trig_loc,
                 )
 
             # Lift field resetsignal to BindNode
@@ -912,10 +993,11 @@ def _expand_scope(
             # Promote regwidth/accesswidth from rdl_props if present
             if "regwidth" in item.rdl_props:
                 rw_raw = item.rdl_props["regwidth"]
+                rw_loc = item.cell_locs.get("prop:regwidth", item.cell_locs.get("props", item.loc))
                 if isinstance(rw_raw, bool):
                     bag.error(
                         "E012_BAD_SYNTAX",
-                        item.cell_locs.get("props", item.loc),
+                        rw_loc,
                         f"寄存器 '{item.name}' 的 regwidth 必须是整数。",
                         raw_value=str(rw_raw),
                     )
@@ -925,16 +1007,17 @@ def _expand_scope(
                     except ValueError:
                         bag.error(
                             "E012_BAD_SYNTAX",
-                            item.cell_locs.get("props", item.loc),
+                            rw_loc,
                             f"寄存器 '{item.name}' 的 regwidth '{rw_raw}' 不是合法整数。",
                             raw_value=str(rw_raw),
                         )
             if "accesswidth" in item.rdl_props:
                 aw_raw = item.rdl_props["accesswidth"]
+                aw_loc = item.cell_locs.get("prop:accesswidth", item.cell_locs.get("props", item.loc))
                 if isinstance(aw_raw, bool):
                     bag.error(
                         "E012_BAD_SYNTAX",
-                        item.cell_locs.get("props", item.loc),
+                        aw_loc,
                         f"寄存器 '{item.name}' 的 accesswidth 必须是整数。",
                         raw_value=str(aw_raw),
                     )
@@ -944,7 +1027,7 @@ def _expand_scope(
                     except ValueError:
                         bag.error(
                             "E012_BAD_SYNTAX",
-                            item.cell_locs.get("props", item.loc),
+                            aw_loc,
                             f"寄存器 '{item.name}' 的 accesswidth '{aw_raw}' 不是合法整数。",
                             raw_value=str(aw_raw),
                         )

@@ -2,18 +2,18 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import openpyxl
 import pytest
 
 from csr_gen.config import load_access_map
 from csr_gen.diagnostics import DiagnosticBag
+from csr_gen.loader import load_workbook_checked
 from csr_gen.runner import build_block_ir, run_block_gen
-from csr_gen.template_gen import generate_block_template
+from csr_gen.template_gen import generate_block_template, save_workbook_atomic
 
 
 def _write_rows(xlsx: Path, module_name: str, rows: list[list[str]], header_overrides: dict[tuple[int, int], str] | None = None) -> Path:
     generate_block_template(xlsx, module_name=module_name)
-    wb = openpyxl.load_workbook(xlsx)
+    wb = load_workbook_checked(xlsx)
     ws = wb["Sheet1"]
     if header_overrides:
         for (r, c), v in header_overrides.items():
@@ -23,13 +23,13 @@ def _write_rows(xlsx: Path, module_name: str, rows: list[list[str]], header_over
         for c, v in enumerate(vals, start=1):
             if v != "":
                 ws.cell(r, c, v)
-    wb.save(xlsx)
+    save_workbook_atomic(wb, xlsx, overwrite=True)
     return xlsx
 
 
 def test_all_19_field_access_types_compile_to_rtl(tmp_path: Path):
     cfg = load_access_map()
-    assert len(cfg.field_access) == 19
+    assert len(cfg.field_access) == 20
 
     rows: list[list[str]] = []
     for idx, (acc, spec) in enumerate(cfg.field_access.items()):
@@ -220,11 +220,11 @@ def test_batch_b_audit_regressions(tmp_path: Path):
         ["REG", "0x30", "WE_FALSE", "w", "[0]", "RO", "", "", "", "we=false; paritycheck=true", ""],
     ]
     bad_xlsx = _write_rows(tmp_path / "batch_b_bad.xlsx", "batch_b_bad", bad_rows)
-    wb = openpyxl.load_workbook(bad_xlsx)
+    wb = load_workbook_checked(bad_xlsx)
     ws = wb["Sheet1"]
     ws.cell(9, 1, "@cpulf")  # typo header -> W001
     ws.cell(9, 2, "apb4-flat")
-    wb.save(bad_xlsx)
+    save_workbook_atomic(wb, bad_xlsx, overwrite=True)
 
     bag_bad = DiagnosticBag()
     build_block_ir(bad_xlsx, load_access_map(), bag_bad)

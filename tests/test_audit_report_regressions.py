@@ -6,7 +6,6 @@ import subprocess
 import zipfile
 from pathlib import Path
 
-import openpyxl
 import pytest
 from click.testing import CliRunner
 
@@ -14,15 +13,16 @@ from csr_gen.cli import main
 from csr_gen.config import load_access_map
 from csr_gen.diagnostics import DiagnosticBag, SourceLoc, SourceMap, format_src_marker
 from csr_gen.importers.ral_importer import _eval_sv_int
+from csr_gen.loader import load_workbook_checked
 from csr_gen.map_runner import run_map_doc, run_map_lint
 from csr_gen.runner import build_block_ir, run_block_gen
 from csr_gen.syntax import parse_bits, parse_kind, parse_rdl_props, parse_shadow, parse_size
-from csr_gen.template_gen import generate_block_template, generate_map_template
+from csr_gen.template_gen import generate_block_template, generate_map_template, save_workbook_atomic
 
 
 def _write_block_rows(path: Path, module_name: str, rows: list[list[str]], *, parity: bool = False) -> Path:
     generate_block_template(path, module_name=module_name, overwrite=True)
-    wb = openpyxl.load_workbook(path)
+    wb = load_workbook_checked(path)
     ws = wb["Sheet1"]
     if parity:
         ws.cell(8, 2, "true")
@@ -30,20 +30,20 @@ def _write_block_rows(path: Path, module_name: str, rows: list[list[str]], *, pa
         for col, val in enumerate(vals, start=1):
             if val != "":
                 ws.cell(idx, col, val)
-    wb.save(path)
+    save_workbook_atomic(wb, path, overwrite=True)
     return path
 
 
 def _write_map_rows(path: Path, module_name: str, rows: list[list[str]]) -> Path:
     generate_map_template(path, module_name=module_name, overwrite=True)
-    wb = openpyxl.load_workbook(path)
+    wb = load_workbook_checked(path)
     ws = wb["Sheet1"]
     ws.cell(2, 2, module_name)
     for idx, vals in enumerate(rows, start=6):
         for col, val in enumerate(vals, start=1):
             if val != "":
                 ws.cell(idx, col, val)
-    wb.save(path)
+    save_workbook_atomic(wb, path, overwrite=True)
     return path
 
 

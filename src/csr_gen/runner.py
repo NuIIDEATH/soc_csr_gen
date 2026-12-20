@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import hashlib
+import shutil
 import tempfile
 from pathlib import Path
 from typing import Any
 
 from peakrdl_cheader.exporter import CHeaderExporter
-from peakrdl_html import HTMLExporter
 from peakrdl_ipxact import IPXACTExporter
 from peakrdl_regblock import RegblockExporter
 from peakrdl_regblock.cpuif.apb3 import APB3_Cpuif, APB3_Cpuif_flattened
@@ -26,6 +27,7 @@ from .emitter import emit_block_rdl
 from .expander import expand_block
 from .loader import SheetData, load_sheet
 from .models import BlockIR
+from .offline_html import export_html
 from .publish import publish_outputs
 from .validator import validate_block
 
@@ -101,8 +103,9 @@ def build_block_ir(
     bag: DiagnosticBag,
     *,
     cpuif_override: str | None = None,
+    sheet_name: str | None = None,
 ) -> BlockIR | None:
-    sheet = load_sheet(xlsx_path, bag)
+    sheet = load_sheet(xlsx_path, bag, sheet_name=sheet_name)
     if sheet is None:
         return None
     return build_block_ir_from_sheet(sheet, cfg, bag, cpuif_override=cpuif_override)
@@ -118,32 +121,38 @@ def run_block_gen(
     err_if_bad_addr_override: bool | None = None,
     err_if_bad_rw_override: bool | None = None,
     access_map_path: str | Path | None = None,
+    sheet_name: str | None = None,
+    summary_out: dict[str, Any] | None = None,
 ) -> tuple[int, DiagnosticBag, list[str]]:
     """Run full Block pipeline. Returns (exit_code, bag, stat_assign_hints)."""
     bag = DiagnosticBag()
 
-    target_set = {t.strip().lower() for t in targets if t.strip()}
+    raw_targets = {t.strip().lower() for t in targets if t.strip()}
+    if "all" in raw_targets:
+        target_set = (raw_targets - {"all"}) | VALID_BLOCK_TARGETS
+    else:
+        target_set = raw_targets
     if not target_set:
         bag.error(
-            "E001_BAD_HEADER",
+            "E000_CLI_ERROR",
             SourceLoc(file=str(xlsx_path), row=1),
             "导出目标 --targets 不能为空。",
-            hint=f"合法目标: {', '.join(sorted(VALID_BLOCK_TARGETS))}。",
+            hint=f"合法目标: {', '.join(sorted(VALID_BLOCK_TARGETS))}, all。",
         )
         return 3, bag, []
     unknown_targets = sorted(target_set - VALID_BLOCK_TARGETS)
     if unknown_targets:
         bag.error(
-            "E001_BAD_HEADER",
+            "E000_CLI_ERROR",
             SourceLoc(file=str(xlsx_path), row=1),
             f"不支持的导出目标: {', '.join(unknown_targets)}。",
-            hint=f"合法目标: {', '.join(sorted(VALID_BLOCK_TARGETS))}。",
+            hint=f"合法目标: {', '.join(sorted(VALID_BLOCK_TARGETS))}, all。",
         )
         return 3, bag, []
 
     if cpuif_override is not None and cpuif_override.strip().lower() not in CPUIF_MAP:
         bag.error(
-            "E001_BAD_HEADER",
+            "E000_CLI_ERROR",
             SourceLoc(file=str(xlsx_path), row=1),
             f"不支持的 CPUIF '{cpuif_override}'。",
             raw_value=cpuif_override,
@@ -154,17 +163,17 @@ def run_block_gen(
     try:
         cfg = load_access_map(access_map_path)
     except Exception as exc:
-        bag.error("E001_BAD_HEADER", SourceLoc(file=str(access_map_path), row=1), f"加载 access_map 失败: {exc}")
+        bag.error("E000_IO_ERROR", SourceLoc(file=str(access_map_path), row=1), f"加载 access_map 失败: {exc}")
         return 3, bag, []
 
-    block = build_block_ir(xlsx_path, cfg, bag, cpuif_override=cpuif_override)
+    block = build_block_ir(xlsx_path, cfg, bag, cpuif_override=cpuif_override, sheet_name=sheet_name)
     if block is None or bag.has_errors():
         return 1, bag, []
 
     out = Path(out_dir)
     if out.exists() and not out.is_dir():
         bag.error(
-            "E001_BAD_HEADER",
+            "E000_IO_ERROR",
             SourceLoc(file=str(out), row=1),
             f"输出路径 '{out}' 已存在且不是目录。",
         )
@@ -173,7 +182,7 @@ def run_block_gen(
     eff_cpuif = (cpuif_override.strip() if cpuif_override is not None else block.cpuif).lower()
     if eff_cpuif not in CPUIF_MAP:
         bag.error(
-            "E001_BAD_HEADER",
+            "E000_CLI_ERROR",
             block.loc,
             f"不支持的 CPUIF '{eff_cpuif}'。",
             hint=f"合法值: {', '.join(CPUIF_MAP.keys())}。",
@@ -224,9 +233,7 @@ def run_block_gen(
                     module_name=block.name,
                 )
             if "html" in target_set:
-                html_dir = stage / "html"
-                html_dir.mkdir(parents=True, exist_ok=True)
-                HTMLExporter().export(root, str(html_dir))
+                export_html(root, stage / "html")
             if "cheader" in target_set:
                 ch_dir = stage / "cheader"
                 ch_dir.mkdir(parents=True, exist_ok=True)
@@ -259,16 +266,56 @@ def run_block_gen(
             hints_name = f"{block.name}_integration_hints.txt"
             if block.stat_assign_hints:
                 (stage / hints_name).write_text("\n".join(block.stat_assign_hints) + "\n", encoding="utf-8")
-            stale_root: list[str] = []
-            if out.is_dir():
-                for p in out.glob("*_integration_hints.txt"):
-                    if p.is_file() and (not block.stat_assign_hints or p.name != hints_name):
-                        stale_root.append(p.name)
-            elif not block.stat_assign_hints:
-                stale_root.append(hints_name)
-            publish_outputs(stage, out, target_set, remove=tuple(stale_root))
+            # Archive input spec (.xlsx and any local INCLUDE files) into out/spec/
+            spec_dir = stage / "spec"
+            spec_dir.mkdir(parents=True, exist_ok=True)
+            src_xlsx = Path(xlsx_path).resolve()
+            shutil.copy2(src_xlsx, spec_dir / src_xlsx.name)
+            for _inc_loc, inc_raw in block.includes:
+                inc_p = (src_xlsx.parent / inc_raw).resolve()
+                if not inc_p.is_file() and "\\" in inc_raw:
+                    alt_inc = (src_xlsx.parent / inc_raw.replace("\\", "/")).resolve()
+                    if alt_inc.is_file():
+                        inc_p = alt_inc
+                if inc_p.is_file():
+                    try:
+                        rel_inc = inc_p.relative_to(src_xlsx.parent)
+                    except ValueError:
+                        tag = hashlib.sha256(str(inc_p).encode("utf-8")).hexdigest()[:6]
+                        rel_inc = Path("_external") / f"{tag}_{inc_p.name}"
+                    dst_inc = spec_dir / rel_inc
+                    dst_inc.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(inc_p, dst_inc)
+            publish_outputs(stage, out, target_set, hints=True, spec=True)
         except OSError as exc:
-            bag.error("E001_BAD_HEADER", SourceLoc(file=str(out), row=1), f"写入输出目录失败: {exc}")
+            bag.error("E000_IO_ERROR", SourceLoc(file=str(out), row=1), f"写入输出目录失败: {exc}")
             return 3, bag, block.stat_assign_hints
+
+        if summary_out is not None:
+            from systemrdl.node import RegNode as RdlRegNode
+
+            reg_count = sum(1 for n in root.top.descendants() if isinstance(n, RdlRegNode))
+            artifacts: list[str] = [str(out / "spec" / Path(xlsx_path).name)]
+            if "rdl" in target_set:
+                artifacts.append(str(out / "rdl" / f"{block.name}.rdl"))
+            if "rtl" in target_set:
+                artifacts.append(str(out / "rtl" / f"{block.name}.sv"))
+            if "html" in target_set:
+                artifacts.append(str(out / "html" / "index.html"))
+            if "cheader" in target_set:
+                artifacts.append(str(out / "cheader" / f"{block.name}.h"))
+            if "uvm" in target_set:
+                artifacts.append(str(out / "uvm" / f"{block.name}_ral.sv"))
+            if "ipxact" in target_set:
+                artifacts.append(str(out / "ipxact" / f"{block.name}.xml"))
+            summary_out.update(
+                {
+                    "module": block.name,
+                    "regs": reg_count,
+                    "size": root.top.size,
+                    "targets": sorted(target_set),
+                    "artifacts": artifacts,
+                }
+            )
 
     return 0, bag, block.stat_assign_hints

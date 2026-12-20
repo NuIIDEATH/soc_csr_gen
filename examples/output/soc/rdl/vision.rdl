@@ -1,0 +1,326 @@
+
+// @src: inputs/vision.xlsx|Sheet1|2|B|addrmap vision
+addrmap vision {
+    name = "vision";
+
+    desc = "vision register block";
+
+    default regwidth = 32;
+    default accesswidth = 32;
+
+    default paritycheck = true;
+
+
+
+    signal {
+        async;
+        activelow;
+        cpuif_reset;
+        field_reset;
+    } arst_n;
+
+
+    // @src: inputs/vision.xlsx|Sheet1|11|C|SIGNAL 'vsync_commit'
+    signal {
+        desc = "Commit buffered writes at VSYNC";
+        activehigh;
+    } vsync_commit;
+    // @src: inputs/vision.xlsx|Sheet1|12|C|SIGNAL 'eof_latch'
+    signal {
+        desc = "Capture a snapshot at end of frame";
+        activehigh;
+    } eof_latch;
+    // @src: inputs/vision.xlsx|Sheet1|15|I|ENUM 'CTRL_mode_e'
+    enum CTRL_mode_e {
+        IDLE = 0x0;
+        RUN = 0x1;
+        BYPASS = 0x2;
+    };
+    // @src: inputs/vision.xlsx|Sheet1|13|C|Reg 'CTRL'
+    reg {
+        desc = "Global control";
+        // @src: inputs/vision.xlsx|Sheet1|14|D|Field 'enable'
+        field {
+            desc = "Enable image processing";
+            sw = rw;
+            hw = r;
+            reset = 0x0;
+        } enable[0:0];
+        // @src: inputs/vision.xlsx|Sheet1|15|D|Field 'mode'
+        field {
+            desc = "Select the operating mode";
+            encode = CTRL_mode_e;
+            sw = rw;
+            hw = r;
+            reset = 0x0;
+        } mode[2:1];
+        // @src: inputs/vision.xlsx|Sheet1|16|D|Field 'soft_rst'
+        field {
+            desc = "Pulse the software reset";
+            sw = w;
+            hw = r;
+            singlepulse = true;
+            reset = 0x0;
+        } soft_rst[3:3];
+        // @src: inputs/vision.xlsx|Sheet1|17|D|Field 'load_en'
+        field {
+            desc = "Request a configuration update";
+            sw = rw;
+            hw = r;
+            hwclr = true;
+            precedence = hw;
+            reset = 0x0;
+        } load_en[4:4];
+    } CTRL @ 0x0;
+    // @src: inputs/vision.xlsx|Sheet1|19|C|Reg 'AWB_GAIN'
+    reg {
+        buffer_writes = true;
+        // @src: inputs/vision.xlsx|Sheet1|19|D|Field 'gain_r'
+        field {
+            desc = "Red gain in unsigned Q8.8 format";
+            sw = rw;
+            hw = r;
+            intwidth = 8;
+            fracwidth = 8;
+            is_signed = false;
+            reset = 0x100;
+        } gain_r[15:0];
+        // @src: inputs/vision.xlsx|Sheet1|20|D|Field 'gain_b'
+        field {
+            desc = "Blue gain in unsigned Q8.8 format";
+            sw = rw;
+            hw = r;
+            intwidth = 8;
+            fracwidth = 8;
+            is_signed = false;
+            reset = 0x100;
+        } gain_b[31:16];
+    } AWB_GAIN @ 0x4;
+    // @src: inputs/vision.xlsx|Sheet1|21|C|Reg 'FRAME_STAT'
+    reg {
+        buffer_reads = true;
+        // @src: inputs/vision.xlsx|Sheet1|21|D|Field 'sum_luma'
+        field {
+            desc = "Luminance sum at end of frame";
+            sw = r;
+            hw = w;
+            we = true;
+            reset = 0x0;
+        } sum_luma[31:0];
+    } FRAME_STAT @ 0x8;
+    // @src: inputs/vision.xlsx|Sheet1|22|C|Reg 'CH_CFG'
+    reg {
+        // @src: inputs/vision.xlsx|Sheet1|22|D|Field 'weight'
+        field {
+            desc = "Per-channel weight";
+            sw = rw;
+            hw = r;
+            reset = 0x100;
+        } weight[15:0];
+    } CH_CFG[4] @ 0x10 += 0x4;
+    // @src: inputs/vision.xlsx|Sheet1|23|C|Reg 'PKT_CNT'
+    reg {
+        regwidth = 64;
+        accesswidth = 32;
+        buffer_reads = true;
+        // @src: inputs/vision.xlsx|Sheet1|23|D|Field 'cnt'
+        field {
+            desc = "64-bit saturating packet counter";
+            sw = r;
+            hw = na;
+            counter = true;
+            saturate = true;
+            reset = 0x0;
+        } cnt[63:0];
+    } PKT_CNT @ 0x40;
+    // @src: inputs/vision.xlsx|Sheet1|24|C|Reg 'ERR_INTR_RAW'
+    reg {
+        desc = "ERR_INTR raw register";
+        // @src: inputs/vision.xlsx|Sheet1|24|D|Field 'ovf_err'
+        field {
+            desc = "FIFO overflow";
+            sw = rw;
+            hw = w;
+            onwrite = woclr;
+            precedence = hw;
+            posedge intr;
+            reset = 0x0;
+        } ovf_err[0:0];
+    } ERR_INTR_RAW @ 0x60;
+    // @src: inputs/vision.xlsx|Sheet1|24|C|Reg 'ERR_INTR_EN'
+    reg {
+        desc = "ERR_INTR en register";
+        // @src: inputs/vision.xlsx|Sheet1|24|D|Field 'ovf_err'
+        field {
+            desc = "FIFO overflow";
+            sw = rw;
+            hw = r;
+            reset = 0x0;
+        } ovf_err[0:0];
+    } ERR_INTR_EN @ 0x64;
+    // @src: inputs/vision.xlsx|Sheet1|25|C|Reg 'WARN_INTR_RAW'
+    reg {
+        desc = "WARN_INTR raw register";
+        // @src: inputs/vision.xlsx|Sheet1|25|D|Field 'crc_warn'
+        field {
+            desc = "CRC warning";
+            sw = rw;
+            hw = w;
+            onwrite = woclr;
+            precedence = hw;
+            intr;
+            reset = 0x0;
+        } crc_warn[0:0];
+    } WARN_INTR_RAW @ 0x70;
+    // @src: inputs/vision.xlsx|Sheet1|25|C|Reg 'WARN_INTR_EN'
+    reg {
+        desc = "WARN_INTR en register";
+        // @src: inputs/vision.xlsx|Sheet1|25|D|Field 'crc_warn'
+        field {
+            desc = "CRC warning";
+            sw = rw;
+            hw = r;
+            reset = 0x0;
+        } crc_warn[0:0];
+    } WARN_INTR_EN @ 0x74;
+    // @src: inputs/vision.xlsx|Sheet1|25|C|Reg 'WARN_INTR_FORCE'
+    reg {
+        desc = "WARN_INTR force register";
+        // @src: inputs/vision.xlsx|Sheet1|25|D|Field 'crc_warn'
+        field {
+            desc = "CRC warning";
+            sw = w;
+            hw = r;
+            singlepulse = true;
+            reset = 0x0;
+        } crc_warn[0:0];
+    } WARN_INTR_FORCE @ 0x78;
+    // @src: inputs/vision.xlsx|Sheet1|26|C|Reg 'IRQ_TOP_RAW'
+    reg {
+        desc = "IRQ_TOP raw register";
+        // @src: inputs/vision.xlsx|Sheet1|26|D|Field 'frame_done'
+        field {
+            desc = "Frame complete";
+            sw = rw;
+            hw = rw;
+            onwrite = woclr;
+            precedence = hw;
+            posedge intr;
+            reset = 0x0;
+        } frame_done[0:0];
+        // @src: inputs/vision.xlsx|Sheet1|27|D|Field 'line_done'
+        field {
+            desc = "Line complete";
+            sw = rw;
+            hw = rw;
+            onwrite = woclr;
+            precedence = hw;
+            negedge intr;
+            reset = 0x0;
+        } line_done[1:1];
+    } IRQ_TOP_RAW @ 0x80;
+    // @src: inputs/vision.xlsx|Sheet1|26|C|Reg 'IRQ_TOP_EN'
+    reg {
+        desc = "IRQ_TOP en register";
+        // @src: inputs/vision.xlsx|Sheet1|26|D|Field 'frame_done'
+        field {
+            desc = "Frame complete";
+            sw = rw;
+            hw = r;
+            reset = 0x0;
+        } frame_done[0:0];
+        // @src: inputs/vision.xlsx|Sheet1|27|D|Field 'line_done'
+        field {
+            desc = "Line complete";
+            sw = rw;
+            hw = r;
+            reset = 0x0;
+        } line_done[1:1];
+    } IRQ_TOP_EN @ 0x84;
+    // @src: inputs/vision.xlsx|Sheet1|26|C|Reg 'IRQ_TOP_STAT'
+    reg {
+        desc = "IRQ_TOP stat register";
+        // @src: inputs/vision.xlsx|Sheet1|26|D|Field 'frame_done'
+        field {
+            desc = "Frame complete";
+            sw = r;
+            hw = w;
+            paritycheck = false;
+        } frame_done[0:0];
+        // @src: inputs/vision.xlsx|Sheet1|27|D|Field 'line_done'
+        field {
+            desc = "Line complete";
+            sw = r;
+            hw = w;
+            paritycheck = false;
+        } line_done[1:1];
+    } IRQ_TOP_STAT @ 0x88;
+    // @src: inputs/vision.xlsx|Sheet1|26|C|Reg 'IRQ_TOP_FORCE'
+    reg {
+        desc = "IRQ_TOP force register";
+        // @src: inputs/vision.xlsx|Sheet1|26|D|Field 'frame_done'
+        field {
+            desc = "Frame complete";
+            sw = w;
+            hw = r;
+            singlepulse = true;
+            reset = 0x0;
+        } frame_done[0:0];
+        // @src: inputs/vision.xlsx|Sheet1|27|D|Field 'line_done'
+        field {
+            desc = "Line complete";
+            sw = w;
+            hw = r;
+            singlepulse = true;
+            reset = 0x0;
+        } line_done[1:1];
+    } IRQ_TOP_FORCE @ 0x8C;
+    // @src: inputs/vision.xlsx|Sheet1|28|C|Reg 'CMD_FIFO'
+    external reg {
+        // @src: inputs/vision.xlsx|Sheet1|28|D|Field 'data'
+        field {
+            desc = "Command FIFO write port";
+            sw = w;
+            hw = r;
+        } data[31:0];
+    } CMD_FIFO @ 0xA0;
+    // @src: inputs/vision.xlsx|Sheet1|29|C|Reg 'RSVD_GAP'
+    reg {
+        desc = "Read zero and ignore writes";
+        // @src: inputs/vision.xlsx|Sheet1|29|C|Field 'rsvd_razwi'
+        field {
+            sw = rw;
+            hw = na;
+            onwrite = wclr;
+            reset = 0x0;
+        } rsvd_razwi[31:0];
+    } RSVD_GAP[4] @ 0xB0 += 0x4;
+    // @src: inputs/vision.xlsx|Sheet1|30|C|MEM 'GAMMA_LUT'
+    external mem {
+        desc = "Gamma lookup table, 256 x 32 bits";
+        mementries = 256;
+        memwidth = 32;
+        sw = rw;
+    } GAMMA_LUT @ 0x400;
+
+    // @src: inputs/vision.xlsx|Sheet1|19|H|BIND
+    AWB_GAIN->wbuffer_trigger = vsync_commit;
+    // @src: inputs/vision.xlsx|Sheet1|21|H|BIND
+    FRAME_STAT->rbuffer_trigger = eof_latch;
+    // @src: inputs/vision.xlsx|Sheet1|24|D|BIND
+    ERR_INTR_RAW.ovf_err->enable = ERR_INTR_EN.ovf_err;
+    // @src: inputs/vision.xlsx|Sheet1|25|D|BIND
+    WARN_INTR_RAW.crc_warn->enable = WARN_INTR_EN.crc_warn;
+    // @src: inputs/vision.xlsx|Sheet1|25|D|BIND
+    WARN_INTR_RAW.crc_warn->hwset = WARN_INTR_FORCE.crc_warn;
+    // @src: inputs/vision.xlsx|Sheet1|26|D|BIND
+    IRQ_TOP_RAW.frame_done->enable = IRQ_TOP_EN.frame_done;
+    // @src: inputs/vision.xlsx|Sheet1|27|D|BIND
+    IRQ_TOP_RAW.line_done->enable = IRQ_TOP_EN.line_done;
+    // @src: inputs/vision.xlsx|Sheet1|26|D|BIND
+    IRQ_TOP_RAW.frame_done->hwset = IRQ_TOP_FORCE.frame_done;
+    // @src: inputs/vision.xlsx|Sheet1|27|D|BIND
+    IRQ_TOP_RAW.line_done->hwset = IRQ_TOP_FORCE.line_done;
+    // @src: inputs/vision.xlsx|Sheet1|31|J|BIND
+    CTRL.load_en->hwclr = vsync_commit;
+};

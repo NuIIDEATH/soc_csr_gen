@@ -1,0 +1,15 @@
+// @src: inputs/ral/timer.sv||16||addrmap timer_pkg__timer_block__apb
+addrmap timer_pkg__timer_block__apb {
+    // @src: inputs/ral/timer.sv||5||reg timer_pkg__period_reg__t
+    reg timer_pkg__period_reg__t {
+        regwidth = 32;
+        // @src: inputs/ral/timer.sv||12||field period
+        field {
+            sw = rw;
+            reset = 0x64;
+        } period[15:0];
+    };
+
+    // @src: inputs/ral/timer.sv||29||channel[2]
+    timer_pkg__period_reg__t channel[2] @ 0x40 += 0x4;
+};

@@ -2,22 +2,20 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import openpyxl
-
 from csr_gen.block_parser import parse_block_sheet
 from csr_gen.config import load_access_map
 from csr_gen.diagnostics import DiagnosticBag
 from csr_gen.emitter import emit_block_rdl
 from csr_gen.expander import expand_block
-from csr_gen.loader import load_sheet
-from csr_gen.template_gen import generate_block_template
+from csr_gen.loader import load_sheet, load_workbook_checked
+from csr_gen.template_gen import generate_block_template, save_workbook_atomic
 from csr_gen.validator import validate_block
 
 
 def test_merged_cells_dedup_and_comment_row_preservation(tmp_path: Path):
     xlsx = tmp_path / "merged.xlsx"
     generate_block_template(xlsx, module_name="merged_blk")
-    wb = openpyxl.load_workbook(xlsx)
+    wb = load_workbook_checked(xlsx)
     ws = wb["Sheet1"]
 
     # Put hidden sheet at index 0 to ensure loader picks first visible sheet
@@ -55,7 +53,7 @@ def test_merged_cells_dedup_and_comment_row_preservation(tmp_path: Path):
     ws.cell(17, 4, "ok")
     ws.cell(17, 5, "[0]")
     ws.cell(17, 6, "RO")
-    wb.save(xlsx)
+    save_workbook_atomic(wb, xlsx, overwrite=True)
 
     bag = DiagnosticBag()
     cfg = load_access_map()
@@ -76,10 +74,10 @@ def test_merged_cells_dedup_and_comment_row_preservation(tmp_path: Path):
 def test_unknown_header_col_warning(tmp_path: Path):
     xlsx = tmp_path / "unk_col.xlsx"
     generate_block_template(xlsx, module_name="unk_col")
-    wb = openpyxl.load_workbook(xlsx)
+    wb = load_workbook_checked(xlsx)
     ws = wb["Sheet1"]
     ws.cell(10, 11, "Descc")  # typo for Desc -> W001_UNKNOWN_COL
-    wb.save(xlsx)
+    save_workbook_atomic(wb, xlsx, overwrite=True)
 
     bag = DiagnosticBag()
     sheet = load_sheet(xlsx, bag)
@@ -92,14 +90,14 @@ def test_unknown_header_col_warning(tmp_path: Path):
 def test_bad_headers_and_orphan_field(tmp_path: Path):
     xlsx = tmp_path / "bad_hdr.xlsx"
     generate_block_template(xlsx, module_name="bad_hdr")
-    wb = openpyxl.load_workbook(xlsx)
+    wb = load_workbook_checked(xlsx)
     ws = wb["Sheet1"]
     ws.cell(2, 2, "")  # missing @module
     ws.cell(3, 2, "16")  # bad @regwidth
     ws.cell(4, 3, "bad_style")  # bad @reset style
     ws.cell(5, 2, "bad_bus")  # bad @cpuif
     ws.cell(8, 2, "maybe")  # bad @parity
-    wb.save(xlsx)
+    save_workbook_atomic(wb, xlsx, overwrite=True)
 
     bag = DiagnosticBag()
     cfg = load_access_map()
@@ -109,13 +107,13 @@ def test_bad_headers_and_orphan_field(tmp_path: Path):
     assert any(d.code == "E001_BAD_HEADER" for d in bag.errors)
 
     # Bad @regwidth / @reset / @cpuif / @parity when @module is present
-    wb2 = openpyxl.load_workbook(xlsx)
+    wb2 = load_workbook_checked(xlsx)
     ws2 = wb2["Sheet1"]
     ws2.cell(2, 2, "good_name")
     ws2.cell(11, 4, "orphan")  # orphan continuation field -> E011
     ws2.cell(11, 5, "[0]")
     ws2.cell(11, 6, "RW")
-    wb2.save(xlsx)
+    save_workbook_atomic(wb2, xlsx, overwrite=True)
 
     bag2 = DiagnosticBag()
     sheet2 = load_sheet(xlsx, bag2)
@@ -129,7 +127,7 @@ def test_bad_headers_and_orphan_field(tmp_path: Path):
 def test_prop_bind_c_col_fallback_and_include(tmp_path: Path):
     xlsx = tmp_path / "pbi.xlsx"
     generate_block_template(xlsx, module_name="pbi_blk")
-    wb = openpyxl.load_workbook(xlsx)
+    wb = load_workbook_checked(xlsx)
     ws = wb["Sheet1"]
     ws.cell(11, 1, "INCLUDE")
     ws.cell(11, 3, "common_defs.rdl")
@@ -147,7 +145,7 @@ def test_prop_bind_c_col_fallback_and_include(tmp_path: Path):
     ws.cell(14, 10, "activehigh")
     ws.cell(15, 1, "BIND")
     ws.cell(15, 3, "CTRL.en->hwclr = clr_sig;")  # fallback C -> J + W002
-    wb.save(xlsx)
+    save_workbook_atomic(wb, xlsx, overwrite=True)
 
     bag = DiagnosticBag()
     cfg = load_access_map()
@@ -169,7 +167,7 @@ def test_prop_bind_c_col_fallback_and_include(tmp_path: Path):
 def test_loader_formula_error_commented_formula_and_dup_header(tmp_path: Path):
     xlsx = tmp_path / "loader_edges.xlsx"
     generate_block_template(xlsx, module_name="loader_edges")
-    wb = openpyxl.load_workbook(xlsx)
+    wb = load_workbook_checked(xlsx)
     ws = wb["Sheet1"]
     # Duplicate @cpuif on Row 9 (blank row before header Row 10)
     ws.cell(9, 1, "@cpuif")
@@ -179,7 +177,7 @@ def test_loader_formula_error_commented_formula_and_dup_header(tmp_path: Path):
     # Row 12: Commented row with uncached formula in Col B -> must NOT report E005
     ws.cell(12, 1, "# disabled row")
     ws.cell(12, 2, "=1+2")
-    wb.save(xlsx)
+    save_workbook_atomic(wb, xlsx, overwrite=True)
 
     bag = DiagnosticBag()
     sheet = load_sheet(xlsx, bag)
@@ -202,7 +200,7 @@ def test_loader_formula_error_commented_formula_and_dup_header(tmp_path: Path):
 def test_audit2_missing_fieldname_rsvd_masked_and_header_order(tmp_path: Path):
     xlsx = tmp_path / "hdr_order.xlsx"
     generate_block_template(xlsx, module_name="hdr_order")
-    wb = openpyxl.load_workbook(xlsx)
+    wb = load_workbook_checked(xlsx)
     ws = wb["Sheet1"]
     # Missing FieldName but Bits filled -> E012; rsvd with F/G/I filled -> W002
     ws.cell(11, 1, "REG")
@@ -214,7 +212,7 @@ def test_audit2_missing_fieldname_rsvd_masked_and_header_order(tmp_path: Path):
     ws.cell(12, 6, "RO")  # W002
     ws.cell(12, 7, "0")  # W002
     ws.cell(12, 9, "E")  # W002
-    wb.save(xlsx)
+    save_workbook_atomic(wb, xlsx, overwrite=True)
 
     bag = DiagnosticBag()
     sheet = load_sheet(xlsx, bag)
@@ -226,11 +224,11 @@ def test_audit2_missing_fieldname_rsvd_masked_and_header_order(tmp_path: Path):
     # Swapped header column order -> E001_BAD_HEADER
     swap_xlsx = tmp_path / "swap.xlsx"
     generate_block_template(swap_xlsx, module_name="swap")
-    wbs = openpyxl.load_workbook(swap_xlsx)
+    wbs = load_workbook_checked(swap_xlsx)
     wss = wbs["Sheet1"]
     wss.cell(10, 2, "RegName")
     wss.cell(10, 3, "Offset")
-    wbs.save(swap_xlsx)
+    save_workbook_atomic(wbs, swap_xlsx, overwrite=True)
     bag_s = DiagnosticBag()
     load_sheet(swap_xlsx, bag_s)
     assert any(d.code == "E001_BAD_HEADER" and "列序错位" in d.message for d in bag_s.errors)
@@ -238,10 +236,10 @@ def test_audit2_missing_fieldname_rsvd_masked_and_header_order(tmp_path: Path):
     # Deleted header column -> E001_BAD_HEADER
     del_xlsx = tmp_path / "del_col.xlsx"
     generate_block_template(del_xlsx, module_name="del_col")
-    wbd = openpyxl.load_workbook(del_xlsx)
+    wbd = load_workbook_checked(del_xlsx)
     wsd = wbd["Sheet1"]
     wsd.cell(10, 11, "")  # delete Desc
-    wbd.save(del_xlsx)
+    save_workbook_atomic(wbd, del_xlsx, overwrite=True)
     bag_d = DiagnosticBag()
     load_sheet(del_xlsx, bag_d)
     assert any(d.code == "E001_BAD_HEADER" and "缺少必要列" in d.message for d in bag_d.errors)
@@ -250,7 +248,7 @@ def test_audit2_missing_fieldname_rsvd_masked_and_header_order(tmp_path: Path):
 def test_audit3_extra_trailing_col_cont_rsvd_props_and_prop_both_cj(tmp_path: Path):
     xlsx = tmp_path / "a3_loader.xlsx"
     generate_block_template(xlsx, module_name="a3_loader")
-    wb = openpyxl.load_workbook(xlsx)
+    wb = load_workbook_checked(xlsx)
     ws = wb["Sheet1"]
     # Col 12 (L): duplicate canonical header 'Desc' -> W001 (P1-4)
     ws.cell(10, 12, "Desc")
@@ -269,7 +267,7 @@ def test_audit3_extra_trailing_col_cont_rsvd_props_and_prop_both_cj(tmp_path: Pa
     ws.cell(13, 1, "PROP")
     ws.cell(13, 3, "ignored_c;")
     ws.cell(13, 10, "lsb0;")
-    wb.save(xlsx)
+    save_workbook_atomic(wb, xlsx, overwrite=True)
 
     bag = DiagnosticBag()
     sheet = load_sheet(xlsx, bag)

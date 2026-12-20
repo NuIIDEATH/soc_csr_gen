@@ -106,7 +106,15 @@ _REGNAME_RE = re.compile(
 _BITS_RANGE_RE = re.compile(r"^(\[)?\s*(\d+)\s*:\s*(\d+)\s*(\])?$")
 _BITS_SINGLE_RE = re.compile(r"^(\[)?\s*(\d+)\s*(\])?$")
 _VERILOG_LIT_RE = re.compile(r"^(\d+)?'([sS]?[bBoOdDhH])([0-9a-fA-F_]+)$")
-_SIZE_RE = re.compile(r"^(0[xX][0-9a-fA-F_]+|\d[\d_]*(?:\.[\d_]+)?)\s*([kKmMgG]?[bB]?)?$")
+_SIZE_RE = re.compile(r"^(0[xX][0-9a-fA-F_]+|\d[\d_]*(?:\.[\d_]+)?)\s*([kKmMgG](?:[iI]?[bB])?)?$")
+_FULLWIDTH_CHARS = frozenset("：；，（）［］【】＝＋！")
+RESET_ALL_ONES = -1
+
+
+def _fw_hint(raw: str) -> str:
+    if any(ch in _FULLWIDTH_CHARS for ch in raw):
+        return " 检测到中文全角符号，请改为英文半角符号。"
+    return ""
 
 VALID_BASES = {
     "REG",
@@ -173,7 +181,7 @@ def parse_kind(
     m = _KIND_RE.match(s)
     if not m:
         raise ValueError(
-            f"无法解析 Kind '{raw}'。合法格式示例: REG, EXT_REG, INTR(raw,en), MEM, REGFILE(external), RSVD(razwi)。"
+            f"无法解析 Kind '{raw}'。合法格式示例: REG, EXT_REG, INTR(raw,en), MEM, REGFILE(external), RSVD(razwi)。{_fw_hint(raw)}"
         )
     base = m.group(1).upper()
     valid_set = allowed_bases if allowed_bases is not None else VALID_BASES
@@ -196,7 +204,7 @@ def parse_regname(raw: str) -> tuple[str, list[int], int | None]:
     m = _REGNAME_RE.match(s)
     if not m:
         raise ValueError(
-            f"无法解析名称 '{raw}'。合法格式示例: CTRL, CH_CFG[4], CH_CFG[4]+=0x10, GAMMA_LUT[1024]。"
+            f"无法解析名称 '{raw}'。合法格式示例: CTRL, CH_CFG[4], CH_CFG[4]+=0x10, GAMMA_LUT[1024]。{_fw_hint(raw)}"
         )
     name = m.group(1)
     dims_raw = m.group(2) or ""
@@ -241,14 +249,22 @@ def parse_bits(raw: str) -> tuple[int, int]:
             raise ValueError(f"位域 '{raw}' 方括号不匹配。")
         bit = int(m.group(2))
         return bit, bit
-    raise ValueError(f"无法解析 Bits '{raw}'。合法格式示例: [7:0], 7:0, [0], 0。")
+    if re.search(r"\d+:\d+:\d+|day", s):
+        raise ValueError(
+            f"无法解析 Bits '{raw}'。检测到 Excel 将位域自动转为了时间格式，请加方括号写作 '[7:0]' 或将单元格设为文本格式 '@'。"
+        )
+    raise ValueError(f"无法解析 Bits '{raw}'。合法格式示例: [7:0], 7:0, [0], 0。{_fw_hint(raw)}")
 
 
 def parse_reset(raw: str) -> tuple[int | None, int | None]:
-    """Return (reset_val, declared_literal_width). Returns (None, None) for '-'/'NONE'/'N/A'/'X'."""
+    """Return (reset_val, declared_literal_width). Returns (None, None) for '-'/'NONE'/'N/A'/'X', (RESET_ALL_ONES, None) for \"'1\"."""
     s = raw.strip()
     if not s or s.upper() in ("-", "NONE", "N/A", "X"):
         return None, None
+    if s == "'0":
+        return 0, None
+    if s == "'1":
+        return RESET_ALL_ONES, None
     m = _VERILOG_LIT_RE.match(s)
     if m:
         width_s, base_ch, digits = m.group(1), m.group(2).lower()[-1], m.group(3).replace("_", "")
@@ -263,7 +279,7 @@ def parse_reset(raw: str) -> tuple[int | None, int | None]:
         val = parse_int_literal(s)
     except ValueError as exc:
         raise ValueError(
-            f"无法解析 Reset '{raw}'。合法格式示例: 0x0, 12'h100, 1'b0, 0, - 或 NONE。"
+            f"无法解析 Reset '{raw}'。合法格式示例: 0x0, 12'h100, 1'b0, '0, '1, 0, - 或 NONE。{_fw_hint(raw)}"
         ) from exc
     if val < 0:
         raise ValueError(f"Reset '{raw}' 不能为负数。")
@@ -274,9 +290,9 @@ def parse_size(raw: str) -> int:
     s = raw.strip()
     m = _SIZE_RE.match(s)
     if not m:
-        raise ValueError(f"无法解析大小 '{raw}'。合法格式示例: 0x100, 4K, 1M, 1G, 64。")
+        raise ValueError(f"无法解析大小 '{raw}'。合法格式示例: 0x100, 4K, 4KiB, 1M, 1G, 64。{_fw_hint(raw)}")
     num_s = m.group(1).replace("_", "")
-    suffix = (m.group(2) or "").upper().rstrip("B")
+    suffix = (m.group(2) or "").upper().rstrip("B").rstrip("I")
     mult = {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3}[suffix]
     if num_s.lower().startswith("0x"):
         if suffix:
@@ -303,7 +319,7 @@ def parse_offset(raw: str) -> tuple[int | None, int | None]:
         if rel < 0:
             raise ValueError(f"相对偏移 '{raw}' 不能为负数。")
         return None, rel
-    abs_val = parse_int_literal(s)
+    abs_val = parse_size(s)
     if abs_val < 0:
         raise ValueError(f"偏移地址 '{raw}' 不能为负数。")
     return abs_val, None
@@ -339,7 +355,7 @@ def parse_shadow(raw: str) -> ShadowSpec | None:
             spec.read_trigger = trig
         else:
             raise ValueError(
-                f"无法解析 Shadow '{raw}'。合法格式示例: W, R, W:vsync_trig, R:eof_trig, W:t1; R:t2。"
+                f"无法解析 Shadow '{raw}'。合法格式示例: W, R, W:vsync_trig, R:eof_trig, W:t1; R:t2。{_fw_hint(raw)}"
             )
     return spec
 
@@ -429,7 +445,7 @@ def parse_inline_enum(raw: str) -> list[tuple[int, str, str]]:
         if not p:
             continue
         if ":" not in p:
-            raise ValueError(f"行内枚举项 '{p}' 缺少冒号。示例: 0:IDLE; 1:RUN; 2:ERR。")
+            raise ValueError(f"行内枚举项 '{p}' 缺少冒号。示例: 0:IDLE; 1:RUN; 2:ERR。{_fw_hint(raw)}")
         val_s, name = p.split(":", 1)
         val = parse_int_literal(val_s.strip())
         if val < 0:

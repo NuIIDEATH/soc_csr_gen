@@ -1,0 +1,6 @@
+# Optional override for simultaneous hardware and software writes.
+field_access:
+  RW_HW:
+    desc: "Software wins simultaneous writes"
+    reset_policy: required
+    props: {sw: rw, hw: rw, we: true, precedence: sw}

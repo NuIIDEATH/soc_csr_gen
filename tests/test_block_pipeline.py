@@ -2,10 +2,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import openpyxl
-
+from csr_gen.loader import load_workbook_checked
 from csr_gen.runner import run_block_gen
-from csr_gen.template_gen import generate_block_template
+from csr_gen.template_gen import generate_block_template, save_workbook_atomic
 
 
 def test_block_with_examples_full_peakrdl_pipeline(tmp_path: Path):
@@ -75,7 +74,7 @@ def test_traceable_message_printer_on_bad_bind(tmp_path: Path):
     out_dir = tmp_path / "out"
     generate_block_template(xlsx, module_name="bad_bind")
 
-    wb = openpyxl.load_workbook(xlsx)
+    wb = load_workbook_checked(xlsx)
     ws = wb["Sheet1"]
     ws.cell(11, 1, "REG")
     ws.cell(11, 2, "0x0")
@@ -87,7 +86,7 @@ def test_traceable_message_printer_on_bad_bind(tmp_path: Path):
     # Valid Excel row, invalid RDL dynamic bind reference caught only by RDLCompiler
     ws.cell(12, 1, "BIND")
     ws.cell(12, 10, "CTRL.nonexistent_field->hwclr = nonexistent_sig;")
-    wb.save(xlsx)
+    save_workbook_atomic(wb, xlsx, overwrite=True)
 
     code, bag, _ = run_block_gen(xlsx, out_dir, targets=["rdl", "rtl"])
     assert code == 2
@@ -96,3 +95,20 @@ def test_traceable_message_printer_on_bad_bind(tmp_path: Path):
     assert err.loc.file == str(xlsx)
     assert err.loc.row == 12, f"Expected traceback to Excel row 12, got: {err}"
     assert err.loc.sheet == "Sheet1"
+
+
+def test_html_is_offline_with_search_fonts_and_math(tmp_path):
+    sheet = generate_block_template(tmp_path / "demo.xlsx", with_examples=True)
+    wb = load_workbook_checked(sheet)
+    wb.active["K14"] = "Enable at $x^2$"
+    save_workbook_atomic(wb, sheet, overwrite=True)
+    out = tmp_path / "out"
+    code, bag, _ = run_block_gen(sheet, out, targets=["html"])
+    assert code == 0, bag.format_text()
+    page = out / "html/index.html"
+    assert list(page.parent.iterdir()) == [page]
+    text = page.read_text()
+    for token in ("data/ral-data-0.json", "search/bkt-0.json", "data:font/woff2;base64,", "MathML", "CH_CFG"):
+        assert token in text
+    for token in ('<script src=', 'href="css/', 'cdn.jsdelivr.net', 'fetch(path)', '../fonts/'):
+        assert token not in text

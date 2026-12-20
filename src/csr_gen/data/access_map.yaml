@@ -1,83 +1,87 @@
 version: "1.0"
 
-# reset_policy: required(必填数值) | optional(数值或-) | forbidden(须-或空) | zero_only(须0或空补0)
+# reset_policy: required | optional (value or -) | forbidden (- or blank) | zero_only (0 or blank->0)
 field_access:
   RW:
-    desc: "软读写，硬只读（标准配置寄存器）"
+    desc: "SW read/write, HW read-only (standard config register)"
     reset_policy: required
     props: { sw: rw, hw: r }
   RW_NA:
-    desc: "软读写，硬不访问（纯软件 Scratchpad）"
+    desc: "SW read/write, no HW access (software scratchpad)"
     reset_policy: required
     props: { sw: rw, hw: na }
+  RW1:
+    desc: "SW write-once after reset, HW read-only (e.g. boot lock)"
+    reset_policy: required
+    props: { sw: rw1, hw: r }
   WO:
-    desc: "软只写，硬只读"
+    desc: "SW write-only, HW read-only"
     reset_policy: required
     props: { sw: w, hw: r }
   RO:
-    desc: "软只读，硬直连状态（纯组合输入，不生成 DFF）"
+    desc: "SW read-only, live HW input (combinational, no flop)"
     reset_policy: forbidden
     props: { sw: r, hw: w }
   RO_WE:
-    desc: "软只读，硬带写使能锁存（生成 DFF + we）"
+    desc: "SW read-only, HW write-enable latched (flop + we)"
     reset_policy: optional
     props: { sw: r, hw: w, we: true }
   RO_CONST:
-    desc: "软只读硬件常量（如 VERSION / ID）"
+    desc: "SW read-only constant (e.g. VERSION / ID)"
     reset_policy: required
     props: { sw: r, hw: na }
   RW_HW:
-    desc: "软硬双向可读写（带硬件写使能 we，默认硬件优先）"
+    desc: "SW/HW read/write with HW write-enable (HW precedence)"
     reset_policy: required
     props: { sw: rw, hw: rw, we: true, precedence: hw }
 
   W1P:
-    desc: "写 1 产生单周期硬件脉冲"
+    desc: "SW write-1 generates single-cycle HW pulse"
     reset_policy: zero_only
     props: { sw: w, hw: r, singlepulse: true }
   W1C:
-    desc: "软件写 1 清零，硬件通过 hwset 置位（避开 hw=w 无 we 每拍覆盖）"
+    desc: "SW write-1-to-clear, HW sets via hwset"
     reset_policy: required
     props: { sw: rw, hw: r, onwrite: woclr, hwset: true, precedence: hw }
   W0C:
-    desc: "软件写 0 清零，硬件通过 hwset 置位"
+    desc: "SW write-0-to-clear, HW sets via hwset"
     reset_policy: required
     props: { sw: rw, hw: r, onwrite: wzc, hwset: true, precedence: hw }
   W1S:
-    desc: "软件写 1 置位，硬件通过 hwclr 清零"
+    desc: "SW write-1-to-set, HW clears via hwclr"
     reset_policy: required
     props: { sw: rw, hw: r, onwrite: woset, hwclr: true, precedence: hw }
   RW_HWCLR:
-    desc: "软件正常读写，硬件可通过 hwclr 清零（如 VSYNC load_en）"
+    desc: "SW read/write, HW clears via hwclr (e.g. VSYNC load_en)"
     reset_policy: required
     props: { sw: rw, hw: r, hwclr: true, precedence: hw }
   RC:
-    desc: "软件读清零，硬件通过 hwset 置位"
+    desc: "SW read-to-clear, HW sets via hwset"
     reset_policy: required
     props: { sw: r, hw: r, onread: rclr, hwset: true, precedence: hw }
   RC_WE:
-    desc: "软件读清零，硬件通过 we 写入多 bit 值"
+    desc: "SW read-to-clear, HW writes multi-bit value via we"
     reset_policy: required
     props: { sw: r, hw: rw, we: true, onread: rclr, precedence: hw }
 
   CNT_INC:
-    desc: "递增计数器，软件可读写清零/预置"
+    desc: "Up counter, SW read/write preload or clear"
     reset_policy: required
     props: { sw: rw, hw: na, counter: true }
   CNT_RO:
-    desc: "递增计数器，软件只读"
+    desc: "Up counter, SW read-only"
     reset_policy: required
     props: { sw: r, hw: na, counter: true }
   CNT_INC_RC:
-    desc: "递增计数器，软件读后清零"
+    desc: "Up counter, SW read-to-clear"
     reset_policy: required
     props: { sw: r, hw: na, counter: true, onread: rclr }
   CNT_INC_W1C:
-    desc: "递增计数器，软件写 1 清零"
+    desc: "Up counter, SW write-1-to-clear"
     reset_policy: required
     props: { sw: rw, hw: na, counter: true, onwrite: woclr }
   CNT_UPDN:
-    desc: "双向加减计数器（自动暴露 1-bit incr 与 decr 端口）"
+    desc: "Up/down counter (exposes 1-bit incr and decr ports)"
     reset_policy: required
     props: { sw: rw, hw: r, counter: true, incrwidth: 1, decrwidth: 1 }
 

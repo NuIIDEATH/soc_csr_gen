@@ -19,7 +19,16 @@ class SourceLoc(BaseModel):
     context: str | None = None
 
     def format_short(self) -> str:
-        parts = [Path(self.file).name]
+        raw = self.file
+        p = Path(raw)
+        if raw.startswith("<") or not p.parent.name:
+            display = p.name or raw
+        else:
+            try:
+                display = p.resolve().relative_to(Path.cwd().resolve()).as_posix()
+            except ValueError:
+                display = f"{p.parent.name}/{p.name}"
+        parts = [display]
         if self.sheet:
             parts.append(f"Sheet '{self.sheet}'")
         parts.append(f"Row {self.row}")
@@ -155,6 +164,8 @@ class DiagnosticBag:
         return any(d.level == "WARN" for d in self.items)
 
     def _sorted_items(self) -> list[Diagnostic]:
+        level_rank = {"INFO": 0, "WARN": 1, "ERROR": 2}
+
         def _col_key(col: str | None) -> tuple[int, int | str]:
             if not col:
                 return (0, 0)
@@ -162,7 +173,10 @@ class DiagnosticBag:
                 return (0, int(col))
             return (1, col)
 
-        return sorted(self.items, key=lambda d: (d.loc.file, d.loc.row, _col_key(d.loc.col)))
+        return sorted(
+            self.items,
+            key=lambda d: (level_rank.get(d.level, 9), d.loc.file, d.loc.row, _col_key(d.loc.col)),
+        )
 
     def format_text(self, *, color: bool | None = None) -> str:
         if color is None:
@@ -175,8 +189,17 @@ class DiagnosticBag:
                 header = f"{_COLORS.get(d.level, '')}{header}{_RESET}"
             lines = [f"{header} {d.loc.format_short()}"]
             if d.import_chain:
+                def _short_chain_file(fp: str) -> str:
+                    p = Path(fp)
+                    if fp.startswith("<") or not p.parent.name:
+                        return p.name or fp
+                    try:
+                        return p.resolve().relative_to(Path.cwd().resolve()).as_posix()
+                    except ValueError:
+                        return f"{p.parent.name}/{p.name}"
+
                 chain_str = " -> ".join(
-                    f"{Path(c.file).name} (Row {c.row}" + (f": {c.context}" if c.context else "") + ")"
+                    f"{_short_chain_file(c.file)} (Row {c.row}" + (f": {c.context}" if c.context else "") + ")"
                     for c in d.import_chain
                 )
                 lines.append(f"  挂载链: {chain_str}")
@@ -188,7 +211,7 @@ class DiagnosticBag:
             if d.hint:
                 lines.append(f"  建议:   {d.hint}")
             blocks.append("\n".join(lines))
-        if blocks:
+        if blocks and (self.errors or self.warnings):
             blocks.append(f"校验完成: {len(self.errors)} errors, {len(self.warnings)} warnings")
         return "\n\n".join(blocks)
 

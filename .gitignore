@@ -7,5 +7,12 @@ __pycache__/
 .ruff_cache/
 dist/
 build/
+examples/build/
+.agents/
+.aws/
+.codex/
+.DS_Store
+~$*.xlsx
+*.xlsx.tmp
 *:Zone.Identifier
 

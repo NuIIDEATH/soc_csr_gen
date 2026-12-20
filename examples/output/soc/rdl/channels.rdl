@@ -1,0 +1,328 @@
+// @src: inputs/channels.xlsx|Sheet1|11|C|INCLUDE
+// Board properties loaded by the INCLUDE row.
+property board_id {
+    type = longint unsigned;
+    component = addrmap;
+};
+
+
+// @src: inputs/channels.xlsx|Sheet1|2|B|addrmap channels
+addrmap channels {
+    name = "channels";
+
+    desc = "channels register block";
+
+    default regwidth = 32;
+    default accesswidth = 32;
+
+    default paritycheck = true;
+
+
+
+    signal {
+        async;
+        activelow;
+        cpuif_reset;
+        field_reset;
+    } arst_n;
+
+
+    // @src: inputs/channels.xlsx|Sheet1|12|J|PROP
+    lsb0; board_id = 17;
+    // @src: inputs/channels.xlsx|Sheet1|13|C|SIGNAL 'soft_reset'
+    signal {
+        desc = "Active-low channel reset";
+        activelow;
+        async;
+    } soft_reset;
+    // @src: inputs/channels.xlsx|Sheet1|14|C|ENUM 'STATE_E'
+    enum STATE_E {
+        IDLE = 0x0 { desc = "Idle"; };
+        RUN = 0x1 { desc = "Running"; };
+    };
+    // @src: inputs/channels.xlsx|Sheet1|16|C|REGFILE 'CH'
+    regfile {
+        desc = "Two independent channels";
+        // @src: inputs/channels.xlsx|Sheet1|17|C|Reg 'CFG'
+        reg {
+            // @src: inputs/channels.xlsx|Sheet1|17|D|Field 'mode'
+            field {
+                desc = "Select channel mode";
+                encode = STATE_E;
+                sw = rw;
+                hw = r;
+                paritycheck = false;
+                reset = 0x0;
+            } mode[1:0];
+        } CFG @ 0x0;
+        // @src: inputs/channels.xlsx|Sheet1|18|C|Reg 'LIMIT'
+        reg {
+            // @src: inputs/channels.xlsx|Sheet1|18|D|Field 'limit_val'
+            field {
+                desc = "Threshold with reset override";
+                sw = rw;
+                hw = r;
+                reset = 0x4;
+            } limit_val[7:0];
+        } LIMIT @ 0x4;
+    } CH[2] @ 0x0 += 0x20;
+    // @src: inputs/channels.xlsx|Sheet1|20|C|RSVD(gap) 'GAP'
+    // RSVD(gap) GAP: [0x0040, 0x0080) (64B) - Unmapped gap
+    // @src: inputs/channels.xlsx|Sheet1|21|C|Reg 'RX_RAW'
+    reg {
+        desc = "RX raw register";
+        // @src: inputs/channels.xlsx|Sheet1|21|D|Field 'done'
+        field {
+            desc = "Interrupt on either edge";
+            sw = rw;
+            hw = w;
+            onwrite = woclr;
+            precedence = hw;
+            bothedge intr;
+            reset = 0x0;
+        } done[0:0];
+    } RX_RAW @ 0x80;
+    // @src: inputs/channels.xlsx|Sheet1|21|C|Reg 'RX_EN'
+    reg {
+        desc = "RX en register";
+        // @src: inputs/channels.xlsx|Sheet1|21|D|Field 'done'
+        field {
+            desc = "Interrupt on either edge";
+            sw = rw;
+            hw = r;
+            reset = 0x0;
+        } done[0:0];
+    } RX_EN @ 0x84;
+    // @src: inputs/channels.xlsx|Sheet1|22|C|Reg 'TX_RAW'
+    reg {
+        desc = "TX raw register";
+        // @src: inputs/channels.xlsx|Sheet1|22|D|Field 'busy'
+        field {
+            desc = "Level-sensitive interrupt";
+            sw = rw;
+            hw = w;
+            onwrite = woclr;
+            precedence = hw;
+            intr;
+            reset = 0x0;
+        } busy[0:0];
+    } TX_RAW @ 0x90;
+    // @src: inputs/channels.xlsx|Sheet1|22|C|Reg 'TX_EN'
+    reg {
+        desc = "TX en register";
+        // @src: inputs/channels.xlsx|Sheet1|22|D|Field 'busy'
+        field {
+            desc = "Level-sensitive interrupt";
+            sw = rw;
+            hw = r;
+            reset = 0x0;
+        } busy[0:0];
+    } TX_EN @ 0x94;
+    // @src: inputs/channels.xlsx|Sheet1|22|C|Reg 'TX_FORCE'
+    reg {
+        desc = "TX force register";
+        // @src: inputs/channels.xlsx|Sheet1|22|D|Field 'busy'
+        field {
+            desc = "Level-sensitive interrupt";
+            sw = w;
+            hw = r;
+            singlepulse = true;
+            reset = 0x0;
+        } busy[0:0];
+    } TX_FORCE @ 0x98;
+    // @src: inputs/channels.xlsx|Sheet1|23|C|Reg 'ERR_RAW'
+    reg {
+        desc = "ERR raw register";
+        // @src: inputs/channels.xlsx|Sheet1|23|D|Field 'lost'
+        field {
+            desc = "Component-specific reset values";
+            sw = rw;
+            hw = rw;
+            onwrite = woclr;
+            precedence = hw;
+            posedge intr;
+            reset = 0x1;
+        } lost[0:0];
+    } ERR_RAW @ 0xA0;
+    // @src: inputs/channels.xlsx|Sheet1|23|C|Reg 'ERR_EN'
+    reg {
+        desc = "ERR en register";
+        // @src: inputs/channels.xlsx|Sheet1|23|D|Field 'lost'
+        field {
+            desc = "Component-specific reset values";
+            sw = rw;
+            hw = r;
+            reset = 0x1;
+        } lost[0:0];
+    } ERR_EN @ 0xA4;
+    // @src: inputs/channels.xlsx|Sheet1|23|C|Reg 'ERR_STAT'
+    reg {
+        desc = "ERR stat register";
+        // @src: inputs/channels.xlsx|Sheet1|23|D|Field 'lost'
+        field {
+            desc = "Component-specific reset values";
+            sw = r;
+            hw = w;
+            paritycheck = false;
+        } lost[0:0];
+    } ERR_STAT @ 0xA8;
+    // @src: inputs/channels.xlsx|Sheet1|23|C|Reg 'ERR_FORCE'
+    reg {
+        desc = "ERR force register";
+        // @src: inputs/channels.xlsx|Sheet1|23|D|Field 'lost'
+        field {
+            desc = "Component-specific reset values";
+            sw = w;
+            hw = r;
+            singlepulse = true;
+            reset = 0x0;
+        } lost[0:0];
+    } ERR_FORCE @ 0xAC;
+    // @src: inputs/channels.xlsx|Sheet1|24|C|Reg 'ALARM_RAW'
+    reg {
+        desc = "ALARM raw register";
+        // @src: inputs/channels.xlsx|Sheet1|24|D|Field 'hot'
+        field {
+            desc = "Interrupt mask and clear";
+            sw = r;
+            hw = w;
+            precedence = hw;
+            intr;
+            reset = 0x0;
+        } hot[0:0];
+    } ALARM_RAW @ 0xB0;
+    // @src: inputs/channels.xlsx|Sheet1|24|C|Reg 'ALARM_MASK'
+    reg {
+        desc = "ALARM mask register";
+        // @src: inputs/channels.xlsx|Sheet1|24|D|Field 'hot'
+        field {
+            desc = "Interrupt mask and clear";
+            sw = rw;
+            hw = r;
+            reset = 0x1;
+        } hot[0:0];
+    } ALARM_MASK @ 0xB4;
+    // @src: inputs/channels.xlsx|Sheet1|24|C|Reg 'ALARM_CLR'
+    reg {
+        desc = "ALARM clr register";
+        // @src: inputs/channels.xlsx|Sheet1|24|D|Field 'hot'
+        field {
+            desc = "Interrupt mask and clear";
+            sw = w;
+            hw = r;
+            singlepulse = true;
+            reset = 0x0;
+        } hot[0:0];
+    } ALARM_CLR @ 0xB8;
+    // @src: inputs/channels.xlsx|Sheet1|25|C|Reg 'PAUSE_RAW'
+    reg {
+        desc = "PAUSE raw register";
+        // @src: inputs/channels.xlsx|Sheet1|25|D|Field 'waiting'
+        field {
+            desc = "Live interrupt state";
+            sw = r;
+            hw = w;
+            paritycheck = false;
+            nonsticky intr;
+        } waiting[0:0];
+    } PAUSE_RAW @ 0xC0;
+    // @src: inputs/channels.xlsx|Sheet1|25|C|Reg 'PAUSE_EN'
+    reg {
+        desc = "PAUSE en register";
+        // @src: inputs/channels.xlsx|Sheet1|25|D|Field 'waiting'
+        field {
+            desc = "Live interrupt state";
+            sw = rw;
+            hw = r;
+            reset = 0x0;
+        } waiting[0:0];
+    } PAUSE_EN @ 0xC4;
+    // @src: inputs/channels.xlsx|Sheet1|25|C|Reg 'PAUSE_HALT_EN'
+    reg {
+        desc = "PAUSE halten register";
+        // @src: inputs/channels.xlsx|Sheet1|25|D|Field 'waiting'
+        field {
+            desc = "Live interrupt state";
+            sw = rw;
+            hw = r;
+            reset = 0x0;
+        } waiting[0:0];
+    } PAUSE_HALT_EN @ 0xC8;
+    // @src: inputs/channels.xlsx|Sheet1|26|C|Reg 'STOP_IRQ_R'
+    reg {
+        desc = "Custom stride and suffixes (raw)";
+        // @src: inputs/channels.xlsx|Sheet1|27|D|Field 'fault'
+        field {
+            sw = rw;
+            hw = w;
+            onwrite = woclr;
+            precedence = hw;
+            posedge intr;
+            reset = 0x0;
+        } fault[0:0];
+    } STOP_IRQ_R @ 0xE0;
+    // @src: inputs/channels.xlsx|Sheet1|26|C|Reg 'STOP_IRQ_M'
+    reg {
+        desc = "Custom stride and suffixes (mask)";
+        // @src: inputs/channels.xlsx|Sheet1|27|D|Field 'fault'
+        field {
+            sw = rw;
+            hw = r;
+            reset = 0x1;
+        } fault[0:0];
+    } STOP_IRQ_M @ 0xE8;
+    // @src: inputs/channels.xlsx|Sheet1|26|C|Reg 'STOP_IRQ_H'
+    reg {
+        desc = "Custom stride and suffixes (haltmask)";
+        // @src: inputs/channels.xlsx|Sheet1|27|D|Field 'fault'
+        field {
+            sw = rw;
+            hw = r;
+            reset = 0x1;
+        } fault[0:0];
+    } STOP_IRQ_H @ 0xF0;
+    // @src: inputs/channels.xlsx|Sheet1|28|C|MEM 'EXT_WINDOW'
+    external mem {
+        desc = "External memory window";
+        mementries = 64;
+        memwidth = 32;
+        sw = rw;
+    } EXT_WINDOW @ 0x100;
+    // @src: inputs/channels.xlsx|Sheet1|29|C|REGFILE 'DEBUG_BANK'
+    external regfile {
+        // @src: inputs/channels.xlsx|Sheet1|30|C|Reg 'DBG'
+        reg {
+            // @src: inputs/channels.xlsx|Sheet1|30|D|Field 'data'
+            field {
+                sw = rw;
+                hw = r;
+                reset = 0x0;
+            } data[31:0];
+        } DBG @ 0x0;
+    } DEBUG_BANK @ 0x200;
+
+    // @src: inputs/channels.xlsx|Sheet1|17|J|BIND
+    CH.CFG.mode->resetsignal = soft_reset;
+    // @src: inputs/channels.xlsx|Sheet1|21|D|BIND
+    RX_RAW.done->enable = RX_EN.done;
+    // @src: inputs/channels.xlsx|Sheet1|22|D|BIND
+    TX_RAW.busy->enable = TX_EN.busy;
+    // @src: inputs/channels.xlsx|Sheet1|22|D|BIND
+    TX_RAW.busy->hwset = TX_FORCE.busy;
+    // @src: inputs/channels.xlsx|Sheet1|23|D|BIND
+    ERR_RAW.lost->enable = ERR_EN.lost;
+    // @src: inputs/channels.xlsx|Sheet1|23|D|BIND
+    ERR_RAW.lost->hwset = ERR_FORCE.lost;
+    // @src: inputs/channels.xlsx|Sheet1|24|D|BIND
+    ALARM_RAW.hot->mask = ALARM_MASK.hot;
+    // @src: inputs/channels.xlsx|Sheet1|24|D|BIND
+    ALARM_RAW.hot->hwclr = ALARM_CLR.hot;
+    // @src: inputs/channels.xlsx|Sheet1|25|D|BIND
+    PAUSE_RAW.waiting->enable = PAUSE_EN.waiting;
+    // @src: inputs/channels.xlsx|Sheet1|25|D|BIND
+    PAUSE_RAW.waiting->haltenable = PAUSE_HALT_EN.waiting;
+    // @src: inputs/channels.xlsx|Sheet1|27|D|BIND
+    STOP_IRQ_R.fault->mask = STOP_IRQ_M.fault;
+    // @src: inputs/channels.xlsx|Sheet1|27|D|BIND
+    STOP_IRQ_R.fault->haltmask = STOP_IRQ_H.fault;
+};

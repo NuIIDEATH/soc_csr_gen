@@ -23,6 +23,7 @@ from .models import (
 )
 from .syntax import (
     BLOCK_BASES,
+    RESET_ALL_ONES,
     is_valid_ident,
     is_valid_module_ident,
     parse_bits,
@@ -152,6 +153,8 @@ def _append_field(parent: RegNode | IntrGroupNode, fn: FieldNode) -> None:
             continue
         fn.raw_props.pop(key, None)
         fn.raw_unset.discard(key)
+        bare_key = key[4:] if key.startswith("reg:") else key
+        parent.cell_locs[f"prop:{bare_key}"] = fn.cell_locs.get("props", fn.loc)
         parent.raw_prop_ops.append((op, key, value))
         if op == "unset":
             props.pop(key, None)
@@ -161,6 +164,35 @@ def _append_field(parent: RegNode | IntrGroupNode, fn: FieldNode) -> None:
             props[key] = value
             unset.discard(key)
     fn.raw_prop_ops = field_ops
+
+
+def _parse_intr_suffix(
+    raw_val: object,
+    intr_name: str,
+    loc: SourceLoc,
+    bag: DiagnosticBag,
+    raw_display: str,
+) -> list[str] | None:
+    if not isinstance(raw_val, str) or not raw_val.strip():
+        bag.error(
+            "E104_INTR_INVALID",
+            loc,
+            "INTR suffix 必须指定逗号分隔的后缀名，如 suffix=RAW,EN。",
+            raw_value=raw_display,
+        )
+        return None
+    suffix_list = [s.strip() for s in raw_val.split(",")]
+    for s_item in suffix_list:
+        cand_ident = f"{intr_name}{s_item if s_item.startswith('_') else '_' + s_item}"
+        ok_s, err_s = is_valid_ident(cand_ident)
+        if not s_item or not ok_s:
+            bag.error(
+                "E104_INTR_INVALID",
+                loc,
+                f"INTR suffix 项 '{s_item}' 拼出的寄存器名非法: {err_s or ''}",
+                raw_value=raw_display,
+            )
+    return suffix_list
 
 
 def parse_block_sheet(
@@ -378,6 +410,13 @@ def parse_block_sheet(
                 f"字段 '{d_val}' 缺少必填的 Bits 列。",
                 hint="示例: [7:0], 7:0, [0], 0。",
             )
+        elif (row_idx, "E") in sheet.excel_time_cells:
+            bag.error(
+                "E012_BAD_SYNTAX",
+                sheet.cell_loc(row_idx, "E", context=f"{parent_ctx} / Field '{d_val}'"),
+                f"无法解析 Bits '{e_val}'。检测到 Excel 将位域自动转为了时间格式，请加方括号写作 '[7:0]' 或将单元格设为文本格式 '@'。",
+                raw_value=e_val,
+            )
         else:
             try:
                 msb, lsb = parse_bits(e_val)
@@ -519,15 +558,18 @@ def parse_block_sheet(
                 elif j_val:
                     try:
                         cont_ops = parse_rdl_props_ops(j_val)
+                        j_loc = sheet.cell_loc(row_idx, "J", context=f"Reg '{active_node.name}'")
                         for op, k, v in cont_ops:
                             if k.startswith(("field:", "mem:", "rf:")):
                                 bag.error(
                                     "E012_BAD_SYNTAX",
-                                    sheet.cell_loc(row_idx, "J", context=f"Reg '{active_node.name}'"),
+                                    j_loc,
                                     f"无字段续行不支持跨作用域属性前缀 '{k}'。",
                                     raw_value=j_val,
                                 )
                                 continue
+                            bare_k = k[4:] if k.startswith("reg:") else k
+                            active_node.cell_locs[f"prop:{bare_k}"] = j_loc
                             active_node.raw_prop_ops.append((op, k, v))
                             if op == "unset":
                                 active_node.raw_unset.add(k)
@@ -558,15 +600,38 @@ def parse_block_sheet(
                 elif j_val:
                     try:
                         cont_ops = parse_rdl_props_ops(j_val)
+                        j_loc = sheet.cell_loc(row_idx, "J", context=f"INTR '{active_node.name}'")
                         for op, k, v in cont_ops:
                             if k.startswith(("field:", "mem:", "rf:")):
                                 bag.error(
                                     "E012_BAD_SYNTAX",
-                                    sheet.cell_loc(row_idx, "J", context=f"INTR '{active_node.name}'"),
+                                    j_loc,
                                     f"INTR 无字段续行不支持跨作用域属性前缀 '{k}'。",
                                     raw_value=j_val,
                                 )
                                 continue
+                            bare_k = k[4:] if k.startswith("reg:") else k
+                            if bare_k == "stride":
+                                if op == "unset":
+                                    active_node.stride = None
+                                else:
+                                    try:
+                                        sv = parse_size(str(v))
+                                        if sv <= 0:
+                                            raise ValueError("stride 必须大于 0。")
+                                        active_node.stride = sv
+                                    except ValueError as exc:
+                                        bag.error("E012_BAD_SYNTAX", j_loc, f"INTR stride 非法: {exc}", raw_value=str(v))
+                                continue
+                            if bare_k == "suffix":
+                                if op == "unset":
+                                    active_node.suffix_list = None
+                                else:
+                                    active_node.suffix_list = _parse_intr_suffix(
+                                        v, active_node.name, j_loc, bag, j_val
+                                    )
+                                continue
+                            active_node.cell_locs[f"prop:{bare_k}"] = j_loc
                             active_node.raw_prop_ops.append((op, k, v))
                             if op == "unset":
                                 active_node.unset_props.add(k)
@@ -602,8 +667,8 @@ def parse_block_sheet(
                     else:
                         try:
                             ev, _ = parse_reset(g_val)
-                            if ev is None:
-                                raise ValueError(f"枚举项 '{d_val}' 值不能为 '-' / 'NONE'。")
+                            if ev is None or ev == RESET_ALL_ONES:
+                                raise ValueError(f"枚举项 '{d_val}' 必须填写显式非负整数值（不能为 '-'/'NONE'/'1）。")
                             active_node.items.append(
                                 EnumItem(
                                     loc=sheet.cell_loc(row_idx, "D", context=f"ENUM '{active_node.name}'"),
@@ -807,8 +872,8 @@ def parse_block_sheet(
                 else:
                     try:
                         ev, _ = parse_reset(g_val)
-                        if ev is None:
-                            raise ValueError(f"枚举项 '{d_val}' 值不能为 '-' / 'NONE'。")
+                        if ev is None or ev == RESET_ALL_ONES:
+                            raise ValueError(f"枚举项 '{d_val}' 必须填写显式非负整数值（不能为 '-'/'NONE'/'1）。")
                         en.items.append(
                             EnumItem(
                                 loc=sheet.cell_loc(row_idx, "D", context=f"ENUM '{c_val}'"),
@@ -1131,25 +1196,13 @@ def parse_block_sheet(
             suffix_list: list[str] | None = None
             if "suffix" in parsed_j:
                 suf_val = parsed_j.pop("suffix")
-                if not isinstance(suf_val, str) or not suf_val.strip():
-                    bag.error(
-                        "E104_INTR_INVALID",
-                        sheet.cell_loc(row_idx, "J", context=f"INTR '{name}'"),
-                        "INTR suffix 必须指定逗号分隔的后缀名，如 suffix=RAW,EN。",
-                        raw_value=j_val,
-                    )
-                else:
-                    suffix_list = [s.strip() for s in suf_val.split(",")]
-                    for s_item in suffix_list:
-                        cand_ident = f"{name}{s_item if s_item.startswith('_') else '_' + s_item}"
-                        ok_s, err_s = is_valid_ident(cand_ident)
-                        if not s_item or not ok_s:
-                            bag.error(
-                                "E104_INTR_INVALID",
-                                sheet.cell_loc(row_idx, "J", context=f"INTR '{name}'"),
-                                f"INTR suffix 项 '{s_item}' 拼出的寄存器名非法: {err_s or ''}",
-                                raw_value=j_val,
-                            )
+                suffix_list = _parse_intr_suffix(
+                    suf_val,
+                    name,
+                    sheet.cell_loc(row_idx, "J", context=f"INTR '{name}'"),
+                    bag,
+                    j_val,
+                )
 
             first_intr_is_rsvd = bool(d_val and d_val.lower() in RESERVED_FIELD_NAMES)
 

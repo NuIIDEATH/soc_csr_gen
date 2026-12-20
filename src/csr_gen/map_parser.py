@@ -7,7 +7,7 @@ from pathlib import Path
 from .diagnostics import DiagnosticBag, SourceLoc
 from .loader import SheetData
 from .models import MapEntry, MapIR
-from .syntax import is_valid_ident, parse_int_literal, parse_regname, parse_size
+from .syntax import SV_KEYWORDS, is_valid_ident, is_valid_module_ident, parse_offset, parse_regname, parse_size
 
 VALID_MAP_HEADERS = ("@type", "@module", "@desc")
 VALID_MAP_KINDS = ("SUBMAP", "RSVD", "MEM")
@@ -64,7 +64,7 @@ def parse_map_sheet(sheet: SheetData, bag: DiagnosticBag) -> MapIR | None:
         )
         return None
     mod_name = m_entry[0]
-    ok, err = is_valid_ident(mod_name)
+    ok, err = is_valid_module_ident(mod_name)
     if not ok:
         bag.error("E002_INVALID_IDENT", m_entry[2], err or "模块名非法", raw_value=mod_name)
 
@@ -133,6 +133,13 @@ def parse_map_sheet(sheet: SheetData, bag: DiagnosticBag) -> MapIR | None:
         ok, err = is_valid_ident(inst_name)
         if not ok:
             bag.error("E002_INVALID_IDENT", sheet.cell_loc(row_idx, "B", context=a_val), err or "实例名非法", raw_value=inst_name)
+        elif inst_name in SV_KEYWORDS:
+            bag.warn(
+                "W005_SV_KEYWORD",
+                sheet.cell_loc(row_idx, "B", context=a_val),
+                f"实例名 '{inst_name}' 命中 SystemVerilog 保留关键字。",
+                raw_value=inst_name,
+            )
 
         if inst_name in seen_insts:
             bag.error(
@@ -181,10 +188,15 @@ def parse_map_sheet(sheet: SheetData, bag: DiagnosticBag) -> MapIR | None:
             else:
                 stride = window_size // n_elems
 
-        # BaseAddr
+        # BaseAddr (supports 0x4000_0000, 64K, +64K relative offset)
         if c_val:
             try:
-                base_addr = parse_int_literal(c_val)
+                abs_addr, rel_addr = parse_offset(c_val)
+                if rel_addr is not None:
+                    base_addr = prev_end + rel_addr
+                else:
+                    assert abs_addr is not None
+                    base_addr = abs_addr
                 if base_addr < 0:
                     raise ValueError("BaseAddr 不能为负数。")
             except ValueError as exc:

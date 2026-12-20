@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import itertools
 import json
 import math
+import re
 import shutil
 import tempfile
 from dataclasses import dataclass, field
@@ -11,7 +13,6 @@ from pathlib import Path
 from typing import Any
 
 from peakrdl_cheader.exporter import CHeaderExporter
-from peakrdl_html import HTMLExporter
 from peakrdl_ipxact import IPXACTExporter
 from peakrdl_uvm import UVMExporter
 from systemrdl import RDLCompileError
@@ -25,6 +26,7 @@ from .importers.ipxact_importer import import_ipxact_into_compiler, prepare_ipxa
 from .loader import load_sheet
 from .map_parser import parse_map_sheet
 from .models import MapEntry, MapIR
+from .offline_html import export_html
 from .publish import publish_outputs
 from .runner import build_block_ir_from_sheet, find_dropped_ipxact_mems, make_compiler
 from .syntax import is_valid_ident
@@ -198,6 +200,7 @@ def _build_map_tree(
     compiler: _MapCompiler,
     module_owners: dict[str, tuple[Path, SourceLoc]],
     env_missing_pyslang: list[bool],
+    sheet_name: str | None = None,
 ) -> _MapContext | None:
     resolved_map = map_path.resolve()
     if resolved_map in active_stack:
@@ -213,7 +216,7 @@ def _build_map_tree(
         return None
 
     local_bag = DiagnosticBag()
-    sheet = load_sheet(resolved_map, local_bag)
+    sheet = load_sheet(resolved_map, local_bag, sheet_name=sheet_name)
     if sheet is None:
         bag.extend_with_chain(local_bag, import_chain)
         return None
@@ -235,19 +238,28 @@ def _build_map_tree(
         for entry in map_ir.entries:
             if entry.kind != "SUBMAP" or not entry.source_path:
                 continue
-            src_candidate = Path(entry.source_path)
+            raw_src = entry.source_path
+            src_candidate = Path(raw_src)
             if not src_candidate.is_absolute():
                 src_candidate = (resolved_map.parent / src_candidate).resolve()
             else:
                 src_candidate = src_candidate.resolve()
 
+            if not src_candidate.exists() and "\\" in raw_src and not re.match(r"^[A-Za-z]:[\\/]", raw_src):
+                alt_candidate = (resolved_map.parent / raw_src.replace("\\", "/")).resolve()
+                if alt_candidate.exists():
+                    src_candidate = alt_candidate
+
             if not src_candidate.exists():
+                hint_msg = f"基准目录: {resolved_map.parent}"
+                if re.match(r"^[A-Za-z]:[\\/]", raw_src):
+                    hint_msg = "检测到 Windows 盘符绝对路径，请改用相对路径并使用正斜杠 '/'。"
                 bag.error(
                     "E405_SOURCE_NOT_FOUND",
                     entry.cell_locs.get("source_path", entry.loc),
                     f"SUBMAP '{entry.inst_name}' 引用的文件不存在: {src_candidate}",
                     raw_value=entry.source_path,
-                    hint=f"基准目录: {resolved_map.parent}",
+                    hint=hint_msg,
                     import_chain=import_chain,
                 )
                 continue
@@ -653,7 +665,7 @@ def _precheck_leaf_budgets_recursive(
                         hint=f"请将 stride 增大至 >= 0x{required_single:X}。",
                         import_chain=ctx.import_chain,
                     )
-                elif actual_total > entry.window_size:
+                if actual_total > entry.window_size:
                     bag.error(
                         "E403_WINDOW_OVERFLOW",
                         entry.cell_locs.get("window_size", entry.loc),
@@ -813,12 +825,13 @@ def _run_map_core(
     defines: list[str] | None,
     access_map_path: str | Path | None,
     cache_dir: Path,
+    sheet_name: str | None = None,
 ) -> tuple[int, DiagnosticBag, _MapContext | None, Any, list[dict[str, str]], list[_PreparedSubmap]]:
     bag = DiagnosticBag()
     try:
         cfg = load_access_map(access_map_path)
     except Exception as exc:
-        bag.error("E001_BAD_HEADER", SourceLoc(file=str(access_map_path), row=1), f"加载 access_map 失败: {exc}")
+        bag.error("E000_IO_ERROR", SourceLoc(file=str(access_map_path), row=1), f"加载 access_map 失败: {exc}")
         return 3, bag, None, None, [], []
 
     rdl_dir = work_dir / "rdl"
@@ -846,6 +859,7 @@ def _run_map_core(
             compiler=compiler,
             module_owners=module_owners,
             env_missing_pyslang=env_missing_pyslang,
+            sheet_name=sheet_name,
         )
     except RDLCompileError:
         return 2, bag, None, None, [], compile_order
@@ -914,6 +928,7 @@ def run_map_lint(
     *,
     defines: list[str] | None = None,
     access_map_path: str | Path | None = None,
+    sheet_name: str | None = None,
 ) -> tuple[int, DiagnosticBag]:
     """Run full recursive Map lint (cycle, missing source, budget, overlap, child blocks)."""
     with tempfile.TemporaryDirectory(prefix="csr_gen_lint_") as td:
@@ -924,6 +939,7 @@ def run_map_lint(
             defines=defines,
             access_map_path=access_map_path,
             cache_dir=work / ".cache",
+            sheet_name=sheet_name,
         )
         return code, bag
 
@@ -937,26 +953,32 @@ def run_map_doc(
     defines: list[str] | None = None,
     access_map_path: str | Path | None = None,
     cache_dir: str | Path | None = None,
+    sheet_name: str | None = None,
+    summary_out: dict[str, Any] | None = None,
 ) -> tuple[int, DiagnosticBag]:
     """Run full recursive Map pipeline with staged output commit. Returns (exit_code, bag)."""
-    target_set = {t.strip().lower() for t in targets if t.strip()}
+    raw_targets = {t.strip().lower() for t in targets if t.strip()}
+    if "all" in raw_targets:
+        target_set = (raw_targets - {"all"}) | VALID_MAP_TARGETS
+    else:
+        target_set = raw_targets
     if not target_set:
         bag = DiagnosticBag()
         bag.error(
-            "E001_BAD_HEADER",
+            "E000_CLI_ERROR",
             SourceLoc(file=str(map_path), row=1),
             "导出目标 --targets 不能为空。",
-            hint=f"合法目标: {', '.join(sorted(VALID_MAP_TARGETS))}。",
+            hint=f"合法目标: {', '.join(sorted(VALID_MAP_TARGETS))}, all。",
         )
         return 3, bag
     unknown_targets = sorted(target_set - VALID_MAP_TARGETS)
     if unknown_targets:
         bag = DiagnosticBag()
         bag.error(
-            "E001_BAD_HEADER",
+            "E000_CLI_ERROR",
             SourceLoc(file=str(map_path), row=1),
             f"不支持的导出目标: {', '.join(unknown_targets)}。",
-            hint=f"合法目标: {', '.join(sorted(VALID_MAP_TARGETS))}。",
+            hint=f"合法目标: {', '.join(sorted(VALID_MAP_TARGETS))}, all。",
         )
         return 3, bag
 
@@ -964,7 +986,7 @@ def run_map_doc(
     if out.exists() and not out.is_dir():
         bag = DiagnosticBag()
         bag.error(
-            "E001_BAD_HEADER",
+            "E000_IO_ERROR",
             SourceLoc(file=str(out), row=1),
             f"输出目录路径已存在且不是目录: {out}",
         )
@@ -976,9 +998,12 @@ def run_map_doc(
         stage = Path(td)
         # M-H2: Stage cache operations inside temp dir so out_dir is untouched on any error or --strict abort
         stage_cache = stage / ".cache"
-        if eff_cache.is_dir():
+        if eff_cache.is_dir() and not eff_cache.is_symlink():
             try:
-                shutil.copytree(eff_cache, stage_cache, dirs_exist_ok=True)
+                shutil.copytree(
+                    eff_cache, stage_cache, dirs_exist_ok=True,
+                    ignore=lambda directory, names: [n for n in names if (Path(directory) / n).is_symlink()],
+                )
             except OSError:
                 pass
         code, bag, root_ctx, root, summary_rows, compile_order = _run_map_core(
@@ -987,15 +1012,14 @@ def run_map_doc(
             defines=defines,
             access_map_path=access_map_path,
             cache_dir=stage_cache,
+            sheet_name=sheet_name,
         )
         if code != 0 or root_ctx is None or root is None:
             return code, bag
 
         try:
             if "html" in target_set:
-                html_dir = stage / "html"
-                html_dir.mkdir(parents=True, exist_ok=True)
-                HTMLExporter().export(root, str(html_dir))
+                export_html(root, stage / "html")
             if "summary" in target_set:
                 env = _get_jinja_env()
                 md_text = env.get_template("addr_summary.md.j2").render(
@@ -1037,11 +1061,21 @@ def run_map_doc(
                     if len(prep.all_top_names) > 1:
                         entry_info["top_names"] = list(prep.all_top_names)
                     if prep.preprocessed is not None:
-                        # Embed includes after preprocessing, independent of source paths.
                         dst = _safe_rdl_path(stage_rdl, prep.top_name)
                         if dst is None:
                             raise ValueError(f"无效的 RDL 输出名称 {prep.top_name!r}")
-                        dst.write_text(prep.preprocessed, encoding="utf-8")
+                        # 3.5: Preserve readable comments/formatting on plain generated XLSX/RAL RDL without directives
+                        orig_text: str | None = None
+                        if prep.source_type in ("XLSX_BLOCK", "XLSX_MAP", "RAL") and prep.rdl_path is not None and prep.rdl_path.is_file():
+                            candidate_text = prep.rdl_path.read_text(encoding="utf-8")
+                            if not re.search(r"^\s*`(?:include|define|ifdef|ifndef)\b", candidate_text, flags=re.M):
+                                orig_text = candidate_text
+                        if orig_text is not None:
+                            if prep.rdl_path.resolve() != dst.resolve():
+                                dst.write_text(orig_text, encoding="utf-8")
+                        else:
+                            # Embed includes after preprocessing, independent of source paths.
+                            dst.write_text(prep.preprocessed, encoding="utf-8")
                         entry_info["rdl_file"] = dst.name
                     elif prep.cleaned_xml_path is not None and prep.cleaned_xml_path.exists():
                         dst_name = prep.cleaned_xml_path.name
@@ -1069,18 +1103,64 @@ def run_map_doc(
         if strict and bag.has_warnings():
             return 1, bag
         try:
-            stale_root: list[str] = []
-            if "summary" in target_set and out.is_dir():
-                keep_sum = {f"{root_ctx.map_ir.name}_addr_map.md", f"{root_ctx.map_ir.name}_addr_map.csv"}
-                for pat in ("*_addr_map.md", "*_addr_map.csv"):
-                    for p in out.glob(pat):
-                        if p.is_file() and p.name not in keep_sum:
-                            stale_root.append(p.name)
-            publish_outputs(stage, out, target_set, remove=tuple(stale_root))
-            if stage_cache.is_dir():
-                shutil.copytree(stage_cache, eff_cache, dirs_exist_ok=True)
+            # Archive root Map Excel and all referenced local spec inputs into out/spec/
+            spec_dir = stage / "spec"
+            spec_dir.mkdir(parents=True, exist_ok=True)
+            root_base = root_ctx.map_path.resolve().parent
+            seen_specs: set[Path] = set()
+
+            def _archive_spec_file(fp: Path) -> None:
+                rp = fp.resolve()
+                if rp in seen_specs or not rp.is_file():
+                    return
+                seen_specs.add(rp)
+                try:
+                    rel_p = rp.relative_to(root_base)
+                except ValueError:
+                    tag = hashlib.sha256(str(rp).encode("utf-8")).hexdigest()[:6]
+                    rel_p = Path("_external") / f"{tag}_{rp.name}"
+                dst_p = spec_dir / rel_p
+                dst_p.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(rp, dst_p)
+
+            def _collect_ctx_specs(c: _MapContext, visited_c: set[int]) -> None:
+                if id(c) in visited_c:
+                    return
+                visited_c.add(id(c))
+                _archive_spec_file(c.map_path)
+                for sp in c.entry_sources.values():
+                    _archive_spec_file(sp)
+                for sc in c.sub_contexts.values():
+                    _collect_ctx_specs(sc, visited_c)
+
+            _collect_ctx_specs(root_ctx, set())
+            publish_outputs(stage, out, target_set, spec=True, cache_dir=eff_cache)
         except OSError as exc:
-            bag.error("E001_BAD_HEADER", SourceLoc(file=str(out), row=1), f"写入输出目录失败: {exc}")
+            bag.error("E000_IO_ERROR", SourceLoc(file=str(out), row=1), f"写入输出目录失败: {exc}")
             return 3, bag
+
+        if summary_out is not None:
+            artifacts: list[str] = [str(out / "spec" / root_ctx.map_path.name)]
+            if "html" in target_set:
+                artifacts.append(str(out / "html" / "index.html"))
+            if "summary" in target_set:
+                artifacts.append(str(out / f"{root_ctx.map_ir.name}_addr_map.md"))
+            if "rdl" in target_set:
+                artifacts.append(str(out / "rdl" / f"{root_ctx.map_ir.name}.rdl"))
+            if "cheader" in target_set:
+                artifacts.append(str(out / "cheader" / f"{root_ctx.map_ir.name}.h"))
+            if "uvm" in target_set:
+                artifacts.append(str(out / "uvm" / f"{root_ctx.map_ir.name}_ral.sv"))
+            if "ipxact" in target_set:
+                artifacts.append(str(out / "ipxact" / f"{root_ctx.map_ir.name}.xml"))
+            summary_out.update(
+                {
+                    "module": root_ctx.map_ir.name,
+                    "entries": len(summary_rows),
+                    "size": root.top.size,
+                    "targets": sorted(target_set),
+                    "artifacts": artifacts,
+                }
+            )
 
     return 0, bag

@@ -5,6 +5,8 @@ from pathlib import Path
 
 from csr_gen.diagnostics import DiagnosticBag, SourceLoc, SourceMap
 from csr_gen.importers.ral_importer import import_ral_to_rdl
+from csr_gen.loader import load_workbook_checked
+from csr_gen.template_gen import save_workbook_atomic
 
 
 def test_ral_filelist_defines_named_configure_and_transitive_inheritance(tmp_path: Path):
@@ -84,7 +86,6 @@ endclass
 
 
 def test_batch_d_extern_this_comments_inheritance_wo_noaccess_cache_and_26_access(tmp_path: Path):
-    import openpyxl
 
     from csr_gen.importers.ral_importer import UVM_ACCESS_MAP
     from csr_gen.map_runner import run_map_doc
@@ -182,7 +183,7 @@ endclass
     # Mount both RAL A and RAL B in one Map and compile through PeakRDL!
     mp = tmp_path / "dual_ral_map.xlsx"
     generate_map_template(mp, module_name="dual_ral_map")
-    wb = openpyxl.load_workbook(mp)
+    wb = load_workbook_checked(mp)
     ws = wb["Sheet1"]
     ws.cell(6, 1, "SUBMAP")
     ws.cell(6, 2, "u_ral_a")
@@ -196,7 +197,7 @@ endclass
     ws.cell(7, 4, "4K")
     ws.cell(7, 5, "RAL")
     ws.cell(7, 6, "./ral_b.sv")
-    wb.save(mp)
+    save_workbook_atomic(wb, mp, overwrite=True)
 
     out_dir = tmp_path / "out_dual"
     code, bag = run_map_doc(mp, out_dir, targets=["rdl", "summary", "html"])
@@ -247,7 +248,6 @@ endclass
 
 
 def test_audit2_ral_same_type_inst_dual_maps_pkg_alias_super_and_inc_cache(tmp_path: Path):
-    import openpyxl
 
     from csr_gen.map_runner import run_map_doc
     from csr_gen.template_gen import generate_map_template
@@ -294,7 +294,7 @@ endclass
     # Mount BOTH `dual_map_blk:apb_map` and `dual_map_blk:axi_map` from the same file in one Map (P0-4, P0-5, P1-8)
     mp = tmp_path / "same_file_maps.xlsx"
     generate_map_template(mp, module_name="same_file_maps")
-    wb = openpyxl.load_workbook(mp)
+    wb = load_workbook_checked(mp)
     ws = wb["Sheet1"]
     ws.cell(6, 1, "SUBMAP")
     ws.cell(6, 2, "u_apb")
@@ -310,7 +310,7 @@ endclass
     ws.cell(7, 5, "RAL")
     ws.cell(7, 6, "./vendor_ral.sv")
     ws.cell(7, 7, "dual_map_blk:axi_map")
-    wb.save(mp)
+    save_workbook_atomic(wb, mp, overwrite=True)
 
     out_dir = tmp_path / "out_same"
     code, bag = run_map_doc(mp, out_dir, targets=["rdl", "summary"])
@@ -347,7 +347,6 @@ endclass
 
 
 def test_audit3_ral_alias_mix_wrong_map_keywords_and_param_extern(tmp_path: Path):
-    import openpyxl
 
     from csr_gen.map_runner import run_map_doc
     from csr_gen.template_gen import generate_map_template
@@ -407,7 +406,7 @@ endclass
     # 2. Mixed apb_map/default_map alias + RDL keyword fields/instances + parameterized extern build -> compiles in PeakRDL!
     mp = tmp_path / "a3_map.xlsx"
     generate_map_template(mp, module_name="a3_map")
-    wb = openpyxl.load_workbook(mp)
+    wb = load_workbook_checked(mp)
     ws = wb["Sheet1"]
     ws.cell(6, 1, "SUBMAP")
     ws.cell(6, 2, "u_mix")
@@ -415,7 +414,7 @@ endclass
     ws.cell(6, 4, "4K")
     ws.cell(6, 5, "RAL")
     ws.cell(6, 6, "./a3_ral.sv")
-    wb.save(mp)
+    save_workbook_atomic(wb, mp, overwrite=True)
 
     out_dir = tmp_path / "out_a3_ral"
     code, bag = run_map_doc(mp, out_dir, targets=["rdl", "summary"])

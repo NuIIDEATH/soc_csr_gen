@@ -1,0 +1,5 @@
+// Board properties loaded by the INCLUDE row.
+property board_id {
+    type = longint unsigned;
+    component = addrmap;
+};

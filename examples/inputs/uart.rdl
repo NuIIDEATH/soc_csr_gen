@@ -1,0 +1,9 @@
+addrmap uart {
+    desc = "UART registers";
+    reg {
+        field { sw = rw; hw = r; } divisor[15:0] = 16'd26;
+    } BAUD @ 0x0;
+    reg {
+        field { sw = r; hw = w; } busy[0:0];
+    } STATUS @ 0x4;
+};

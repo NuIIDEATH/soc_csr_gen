@@ -2,21 +2,19 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import openpyxl
-
 from csr_gen.block_parser import parse_block_sheet
 from csr_gen.config import load_access_map
 from csr_gen.diagnostics import DiagnosticBag
 from csr_gen.expander import expand_block
-from csr_gen.loader import load_sheet
-from csr_gen.template_gen import generate_block_template
+from csr_gen.loader import load_sheet, load_workbook_checked
+from csr_gen.template_gen import generate_block_template, save_workbook_atomic
 from csr_gen.validator import validate_block
 
 
 def test_multi_error_aggregation_in_one_lint(tmp_path: Path):
     xlsx = tmp_path / "errors.xlsx"
     generate_block_template(xlsx)
-    wb = openpyxl.load_workbook(xlsx)
+    wb = load_workbook_checked(xlsx)
     ws = wb["Sheet1"]
 
     rows = [
@@ -59,7 +57,7 @@ def test_multi_error_aggregation_in_one_lint(tmp_path: Path):
     # Unclosed REGFILE
     ws.cell(25, 1, "REGFILE")
     ws.cell(25, 3, "OPEN_RF")
-    wb.save(xlsx)
+    save_workbook_atomic(wb, xlsx, overwrite=True)
 
     cfg = load_access_map()
     bag = DiagnosticBag()

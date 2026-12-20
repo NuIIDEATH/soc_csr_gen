@@ -2,12 +2,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import openpyxl
-
 from csr_gen.diagnostics import DiagnosticBag, SourceLoc, SourceMap
 from csr_gen.importers.ral_importer import UVM_ACCESS_MAP, import_ral_to_rdl
+from csr_gen.loader import load_workbook_checked
 from csr_gen.map_runner import run_map_doc
-from csr_gen.template_gen import generate_map_template
+from csr_gen.template_gen import generate_map_template, save_workbook_atomic
 
 
 def _build_rich_ral_sv() -> str:
@@ -174,7 +173,7 @@ def test_ral_broken_sv_syntax_traceback_and_map_e2e(tmp_path: Path, monkeypatch)
     bad_sv.write_text("class broken extends uvm_reg_block;\n  int ;\nendclass\n", encoding="utf-8")
     map_bad = tmp_path / "bad_map.xlsx"
     generate_map_template(map_bad, module_name="bad_map")
-    wb = openpyxl.load_workbook(map_bad)
+    wb = load_workbook_checked(map_bad)
     ws = wb["Sheet1"]
     ws.cell(6, 1, "SUBMAP")
     ws.cell(6, 2, "u_bad_ral")
@@ -182,7 +181,7 @@ def test_ral_broken_sv_syntax_traceback_and_map_e2e(tmp_path: Path, monkeypatch)
     ws.cell(6, 4, "4K")
     ws.cell(6, 5, "RAL")
     ws.cell(6, 6, "./bad.sv")
-    wb.save(map_bad)
+    save_workbook_atomic(wb, map_bad, overwrite=True)
 
     code, bag = run_map_doc(map_bad, tmp_path / "out_bad", targets=["rdl"])
     assert code == 1
@@ -198,7 +197,7 @@ def test_ral_broken_sv_syntax_traceback_and_map_e2e(tmp_path: Path, monkeypatch)
     good_sv.write_text(_build_rich_ral_sv(), encoding="utf-8")
     map_ok = tmp_path / "soc_ral_map.xlsx"
     generate_map_template(map_ok, module_name="soc_ral_map")
-    wb2 = openpyxl.load_workbook(map_ok)
+    wb2 = load_workbook_checked(map_ok)
     ws2 = wb2["Sheet1"]
     ws2.cell(6, 1, "SUBMAP")
     ws2.cell(6, 2, "u_pcie")
@@ -207,7 +206,7 @@ def test_ral_broken_sv_syntax_traceback_and_map_e2e(tmp_path: Path, monkeypatch)
     ws2.cell(6, 5, "AUTO")
     ws2.cell(6, 6, "./good_ral.sv")
     ws2.cell(6, 7, "top_ral_blk:default_map")
-    wb2.save(map_ok)
+    save_workbook_atomic(wb2, map_ok, overwrite=True)
 
     out_ok = tmp_path / "out_ok"
     code_ok, bag_ok = run_map_doc(map_ok, out_ok, targets=["html", "summary", "rdl"])

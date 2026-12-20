@@ -1,0 +1,2 @@
+assign hwif_in.IRQ_TOP_STAT.frame_done.next = hwif_out.IRQ_TOP_RAW.frame_done.value & hwif_out.IRQ_TOP_EN.frame_done.value;
+assign hwif_in.IRQ_TOP_STAT.line_done.next = hwif_out.IRQ_TOP_RAW.line_done.value & hwif_out.IRQ_TOP_EN.line_done.value;

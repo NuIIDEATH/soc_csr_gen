@@ -1,0 +1,240 @@
+
+// @src: inputs/access_demo.xlsx|Sheet1|2|B|addrmap access_demo
+addrmap access_demo {
+    name = "access_demo";
+
+    desc = "access_demo register block";
+
+    default regwidth = 32;
+    default accesswidth = 32;
+
+
+
+    signal {
+        async;
+        activelow;
+        cpuif_reset;
+        field_reset;
+    } arst_n;
+
+
+    // @src: inputs/access_demo.xlsx|Sheet1|11|C|Reg 'R_RW'
+    reg {
+        // @src: inputs/access_demo.xlsx|Sheet1|11|D|Field 'f_rw'
+        field {
+            desc = "Software configuration";
+            sw = rw;
+            hw = r;
+            reset = 0x0;
+        } f_rw[0:0];
+    } R_RW @ 0x0;
+    // @src: inputs/access_demo.xlsx|Sheet1|12|C|Reg 'R_RW_NA'
+    reg {
+        // @src: inputs/access_demo.xlsx|Sheet1|12|D|Field 'f_rw_na'
+        field {
+            desc = "Software scratch register";
+            sw = rw;
+            hw = na;
+            reset = 0x0;
+        } f_rw_na[0:0];
+    } R_RW_NA @ 0x4;
+    // @src: inputs/access_demo.xlsx|Sheet1|13|C|Reg 'R_WO'
+    reg {
+        // @src: inputs/access_demo.xlsx|Sheet1|13|D|Field 'f_wo'
+        field {
+            desc = "Write-only command";
+            sw = w;
+            hw = r;
+            reset = 0x0;
+        } f_wo[0:0];
+    } R_WO @ 0x8;
+    // @src: inputs/access_demo.xlsx|Sheet1|14|C|Reg 'R_RO'
+    reg {
+        // @src: inputs/access_demo.xlsx|Sheet1|14|D|Field 'f_ro'
+        field {
+            desc = "Live hardware status";
+            sw = r;
+            hw = w;
+        } f_ro[0:0];
+    } R_RO @ 0xC;
+    // @src: inputs/access_demo.xlsx|Sheet1|15|C|Reg 'R_RO_WE'
+    reg {
+        // @src: inputs/access_demo.xlsx|Sheet1|15|D|Field 'f_ro_we'
+        field {
+            desc = "Latched hardware status";
+            sw = r;
+            hw = w;
+            we = true;
+            reset = 0x0;
+        } f_ro_we[0:0];
+    } R_RO_WE @ 0x10;
+    // @src: inputs/access_demo.xlsx|Sheet1|16|C|Reg 'R_RO_CONST'
+    reg {
+        // @src: inputs/access_demo.xlsx|Sheet1|16|D|Field 'f_ro_const'
+        field {
+            desc = "Read-only constant";
+            sw = r;
+            hw = na;
+            reset = 0x0;
+        } f_ro_const[0:0];
+    } R_RO_CONST @ 0x14;
+    // @src: inputs/access_demo.xlsx|Sheet1|17|C|Reg 'R_RW_HW'
+    reg {
+        // @src: inputs/access_demo.xlsx|Sheet1|17|D|Field 'f_rw_hw'
+        field {
+            desc = "Shared software and hardware state";
+            sw = rw;
+            hw = rw;
+            we = true;
+            precedence = hw;
+            reset = 0x0;
+        } f_rw_hw[0:0];
+    } R_RW_HW @ 0x18;
+    // @src: inputs/access_demo.xlsx|Sheet1|18|C|Reg 'R_W1P'
+    reg {
+        // @src: inputs/access_demo.xlsx|Sheet1|18|D|Field 'f_w1p'
+        field {
+            desc = "One-cycle pulse on write";
+            sw = w;
+            hw = r;
+            singlepulse = true;
+            reset = 0x0;
+        } f_w1p[0:0];
+    } R_W1P @ 0x1C;
+    // @src: inputs/access_demo.xlsx|Sheet1|19|C|Reg 'R_W1C'
+    reg {
+        // @src: inputs/access_demo.xlsx|Sheet1|19|D|Field 'f_w1c'
+        field {
+            desc = "Write one to clear";
+            sw = rw;
+            hw = r;
+            onwrite = woclr;
+            hwset = true;
+            precedence = hw;
+            reset = 0x0;
+        } f_w1c[0:0];
+    } R_W1C @ 0x20;
+    // @src: inputs/access_demo.xlsx|Sheet1|20|C|Reg 'R_W0C'
+    reg {
+        // @src: inputs/access_demo.xlsx|Sheet1|20|D|Field 'f_w0c'
+        field {
+            desc = "Write zero to clear";
+            sw = rw;
+            hw = r;
+            onwrite = wzc;
+            hwset = true;
+            precedence = hw;
+            reset = 0x0;
+        } f_w0c[0:0];
+    } R_W0C @ 0x24;
+    // @src: inputs/access_demo.xlsx|Sheet1|21|C|Reg 'R_W1S'
+    reg {
+        // @src: inputs/access_demo.xlsx|Sheet1|21|D|Field 'f_w1s'
+        field {
+            desc = "Write one to set";
+            sw = rw;
+            hw = r;
+            onwrite = woset;
+            hwclr = true;
+            precedence = hw;
+            reset = 0x0;
+        } f_w1s[0:0];
+    } R_W1S @ 0x28;
+    // @src: inputs/access_demo.xlsx|Sheet1|22|C|Reg 'R_RW_HWCLR'
+    reg {
+        // @src: inputs/access_demo.xlsx|Sheet1|22|D|Field 'f_rw_hwclr'
+        field {
+            desc = "Hardware-clearable configuration";
+            sw = rw;
+            hw = r;
+            hwclr = true;
+            precedence = hw;
+            reset = 0x0;
+        } f_rw_hwclr[0:0];
+    } R_RW_HWCLR @ 0x2C;
+    // @src: inputs/access_demo.xlsx|Sheet1|23|C|Reg 'R_RC'
+    reg {
+        // @src: inputs/access_demo.xlsx|Sheet1|23|D|Field 'f_rc'
+        field {
+            desc = "Clear on read";
+            sw = r;
+            hw = r;
+            onread = rclr;
+            hwset = true;
+            precedence = hw;
+            reset = 0x0;
+        } f_rc[0:0];
+    } R_RC @ 0x30;
+    // @src: inputs/access_demo.xlsx|Sheet1|24|C|Reg 'R_RC_WE'
+    reg {
+        // @src: inputs/access_demo.xlsx|Sheet1|24|D|Field 'f_rc_we'
+        field {
+            desc = "Read-clear with hardware write enable";
+            sw = r;
+            hw = rw;
+            we = true;
+            onread = rclr;
+            precedence = hw;
+            reset = 0x0;
+        } f_rc_we[3:0];
+    } R_RC_WE @ 0x34;
+    // @src: inputs/access_demo.xlsx|Sheet1|25|C|Reg 'R_CNT_INC'
+    reg {
+        // @src: inputs/access_demo.xlsx|Sheet1|25|D|Field 'f_cnt_inc'
+        field {
+            desc = "Presettable up counter";
+            sw = rw;
+            hw = na;
+            counter = true;
+            reset = 0x0;
+        } f_cnt_inc[3:0];
+    } R_CNT_INC @ 0x38;
+    // @src: inputs/access_demo.xlsx|Sheet1|26|C|Reg 'R_CNT_RO'
+    reg {
+        // @src: inputs/access_demo.xlsx|Sheet1|26|D|Field 'f_cnt_ro'
+        field {
+            desc = "Read-only up counter";
+            sw = r;
+            hw = na;
+            counter = true;
+            reset = 0x0;
+        } f_cnt_ro[3:0];
+    } R_CNT_RO @ 0x3C;
+    // @src: inputs/access_demo.xlsx|Sheet1|27|C|Reg 'R_CNT_INC_RC'
+    reg {
+        // @src: inputs/access_demo.xlsx|Sheet1|27|D|Field 'f_cnt_inc_rc'
+        field {
+            desc = "Read-clear up counter";
+            sw = r;
+            hw = na;
+            counter = true;
+            onread = rclr;
+            reset = 0x0;
+        } f_cnt_inc_rc[3:0];
+    } R_CNT_INC_RC @ 0x40;
+    // @src: inputs/access_demo.xlsx|Sheet1|28|C|Reg 'R_CNT_INC_W1C'
+    reg {
+        // @src: inputs/access_demo.xlsx|Sheet1|28|D|Field 'f_cnt_inc_w1c'
+        field {
+            desc = "Write-one-to-clear up counter";
+            sw = rw;
+            hw = na;
+            counter = true;
+            onwrite = woclr;
+            reset = 0x0;
+        } f_cnt_inc_w1c[3:0];
+    } R_CNT_INC_W1C @ 0x44;
+    // @src: inputs/access_demo.xlsx|Sheet1|29|C|Reg 'R_CNT_UPDN'
+    reg {
+        // @src: inputs/access_demo.xlsx|Sheet1|29|D|Field 'f_cnt_updn'
+        field {
+            desc = "Bidirectional counter";
+            sw = rw;
+            hw = r;
+            counter = true;
+            incrwidth = 1;
+            decrwidth = 1;
+            reset = 0x0;
+        } f_cnt_updn[3:0];
+    } R_CNT_UPDN @ 0x48;
+};

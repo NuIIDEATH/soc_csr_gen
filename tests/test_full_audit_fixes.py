@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 import subprocess
@@ -14,14 +15,15 @@ from csr_gen.cli import main
 from csr_gen.config import load_access_map
 from csr_gen.diagnostics import DiagnosticBag
 from csr_gen.importers.ral_importer import _eval_sv_int
+from csr_gen.loader import load_workbook_checked
 from csr_gen.map_runner import run_map_doc, run_map_lint
 from csr_gen.runner import build_block_ir, run_block_gen
-from csr_gen.template_gen import generate_block_template, generate_map_template
+from csr_gen.template_gen import generate_block_template, generate_map_template, save_workbook_atomic
 
 
 def _write_block(path: Path, module_name: str, rows: list[list[str]], *, parity: bool = False) -> Path:
     generate_block_template(path, module_name=module_name, overwrite=True)
-    wb = openpyxl.load_workbook(path)
+    wb = load_workbook_checked(path)
     ws = wb["Sheet1"]
     if parity:
         ws.cell(8, 2, "true")
@@ -29,20 +31,20 @@ def _write_block(path: Path, module_name: str, rows: list[list[str]], *, parity:
         for col, val in enumerate(vals, start=1):
             if val != "":
                 ws.cell(idx, col, val)
-    wb.save(path)
+    save_workbook_atomic(wb, path, overwrite=True)
     return path
 
 
 def _write_map(path: Path, module_name: str, rows: list[list[str]]) -> Path:
     generate_map_template(path, module_name=module_name, overwrite=True)
-    wb = openpyxl.load_workbook(path)
+    wb = load_workbook_checked(path)
     ws = wb["Sheet1"]
     ws.cell(2, 2, module_name)
     for idx, vals in enumerate(rows, start=6):
         for col, val in enumerate(vals, start=1):
             if val != "":
                 ws.cell(idx, col, val)
-    wb.save(path)
+    save_workbook_atomic(wb, path, overwrite=True)
     return path
 
 
@@ -253,10 +255,10 @@ def test_b4_b5_b6_b7_b8_b9_b10_b12_b13_b14_block_audit_fixes(tmp_path: Path):
 
 def test_b11_loader_detects_uncached_array_formula(tmp_path: Path):
     xlsx = _write_block(tmp_path / "arr_f.xlsx", "arr_f", [["REG", "0x0", "R0", "f", "[0]", "RW", "0"]])
-    wb = openpyxl.load_workbook(xlsx)
+    wb = load_workbook_checked(xlsx)
     ws = wb["Sheet1"]
     ws["C11"] = ArrayFormula("C11", '=CONCAT("R","0")')
-    wb.save(xlsx)
+    save_workbook_atomic(wb, xlsx, overwrite=True)
     bag = DiagnosticBag()
     build_block_ir(xlsx, load_access_map(), bag)
     assert any(d.code == "E005_UNCACHED_FORMULA" for d in bag.errors)
@@ -473,9 +475,9 @@ addrmap blk_b { reg { field { sw=rw; } f[0:0]=0; } R1 @ 0x0; };
 
     # M-L9: --cpuif CLI override supersedes invalid @cpuif in Excel header
     bad_cpu = _write_block(tmp_path / "bad_cpu.xlsx", "bad_cpu", [["REG", "0x0", "R0", "f", "[0]", "RW", "0"]])
-    wb = openpyxl.load_workbook(bad_cpu)
+    wb = load_workbook_checked(bad_cpu)
     wb["Sheet1"].cell(5, 2, "not_a_bus")
-    wb.save(bad_cpu)
+    save_workbook_atomic(wb, bad_cpu, overwrite=True)
     code_cpu, bag_cpu, _ = run_block_gen(bad_cpu, tmp_path / "out_cpu", targets=["rtl"], cpuif_override="apb4")
     assert code_cpu == 0, bag_cpu.format_text(color=False)
 
@@ -710,3 +712,255 @@ endmodule
         check=False,
     )
     assert r_ver.returncode == 0, r_ver.stderr
+
+    rtl = out / "rtl"
+    full = subprocess.run(
+        ["verilator", "--lint-only", "--top-module", "demo_isp", "-Wno-fatal",
+         str(rtl / "demo_isp_pkg.sv"), str(rtl / "demo_isp.sv")],
+        capture_output=True, text=True, check=False,
+    )
+    assert full.returncode == 0, full.stderr
+    # Keep diagnostics visible and allow only the known PeakRDL patterns.
+    lines = full.stderr.splitlines()
+    for idx, line in enumerate(lines):
+        if not line.startswith("%Warning"):
+            continue
+        context = "\n".join(lines[idx:idx + 4])
+        if line.startswith("%Warning-MULTIDRIVEN:") and line.endswith(("'field_combo'", "'field_storage'")):
+            continue
+        if line.startswith("%Warning-WIDTHEXPAND:") and "64'hffffffffffffffff" in context:
+            continue
+        if line.startswith("%Warning-CMPCONST:") and "11'h400 + 11'h3ff" in context:
+            continue
+        pytest.fail(context)
+
+
+def test_only_prune_owned_outputs(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    manual = [out / "manual_integration_hints.txt", out / "manual_addr_map.md", out / "manual_addr_map.csv"]
+    for path in manual:
+        path.write_text("handwritten")
+    block = _write_block(tmp_path / "ctrl.xlsx", "ctrl", [["INTR4", "0", "IRQ", "irq", "0", "POS"]])
+    soc = _write_map(tmp_path / "soc.xlsx", "soc", [["MEM", "ram", "0", "4K"]])
+    assert run_block_gen(block, out, targets=["rtl"])[0] == 0
+    assert run_map_doc(soc, out, targets=["summary"])[0] == 0
+    assert (out / "ctrl_integration_hints.txt").is_file()
+    assert all(path.is_file() for path in manual)
+    block = _write_block(block, "ctrl", [["REG", "0", "R0", "f", "0", "RW", "0"]])
+    assert run_block_gen(block, out, targets=["rtl"])[0] == 0
+    assert not (out / "ctrl_integration_hints.txt").exists()
+    assert (out / "soc_addr_map.csv").is_file()
+
+
+def test_invalid_manifest_entries_never_pruned(tmp_path):
+    out = tmp_path / "out"
+    (out / "rdl").mkdir(parents=True)
+    keep = [tmp_path / "keep.txt", out / "notes.txt", out / "rdl/notes.txt"]
+    for path in keep:
+        path.write_text("user notes")
+    (out / ".csr_gen_manifest.json").write_text(json.dumps({
+        "rdl": ["notes.txt", "rdl/notes.txt"],
+        "__root__": ["notes.txt"],
+    }))
+    block = _write_block(tmp_path / "ctrl.xlsx", "ctrl", [["REG", "0", "R0", "f", "0", "RW", "0"]])
+    assert run_block_gen(block, out, targets=["rdl"])[0] == 0
+    assert all(p.is_file() for p in keep)
+    digest = hashlib.sha256(b"user notes").hexdigest()
+    invalid = ["../keep.txt", str(keep[0]), "notes.txt", "rdl/notes.txt", "rdl/../notes.txt"]
+    (out / ".csr_gen_manifest.json").write_text(json.dumps({"rdl": dict.fromkeys(invalid, digest)}))
+    assert run_block_gen(block, out, targets=["rdl"])[0] == 0
+    assert all(p.is_file() and p.read_text() == "user notes" for p in keep)
+
+
+def test_map_cache_error_restores_previous_files(tmp_path):
+    out = tmp_path / "out"
+    (out / "rdl").mkdir(parents=True)
+    old = out / "rdl/soc.rdl"
+    old.write_text("old")
+    (out / ".cache").write_text("conflict")
+    (tmp_path / "main.sv").write_text(_SV_REG + """
+class top_blk extends uvm_reg_block;
+  reg_t ctrl;
+  function void build(); default_map.add_reg(ctrl, 0); endfunction
+endclass
+""")
+    soc = _write_map(tmp_path / "soc.xlsx", "soc", [["SUBMAP", "u", "0", "4K", "RAL", "main.sv"]])
+    code, _ = run_map_doc(soc, out, targets=["rdl", "summary"])
+    assert code == 3
+    assert old.read_text() == "old" and not (out / "soc_addr_map.csv").exists()
+    assert not (out / ".csr_gen_manifest.json").exists()
+
+
+def test_intr_reset_override_not_applied_to_pulse_or_wire(tmp_path):
+    block = _write_block(tmp_path / "ctrl.xlsx", "ctrl", [["INTR4", "0", "IRQ", "ev", "0", "POS", "", "", "", "reset=1"]])
+    code, bag, _ = run_block_gen(block, tmp_path / "out", targets=["rdl", "rtl"])
+    assert code == 0, bag.format_text()
+    ir = build_block_ir(block, load_access_map(), DiagnosticBag())
+    resets = {node.name: node.fields[0].reset_val for node in ir.children if hasattr(node, "fields")}
+    assert resets["IRQ_FORCE"] == 0 and resets["IRQ_STAT"] is None and resets["IRQ_EN"] == 1
+
+
+_SV_REG = """
+class reg_t extends uvm_reg;
+  rand uvm_reg_field flag;
+  function new(string name); super.new(name,32,0); endfunction
+  function void build(); flag.configure(this,8,0,"RW",0,0,1,1,0); endfunction
+endclass
+"""
+
+
+def _ral_view(tmp_path, body, *, members="reg_t ctrl;", parent="uvm_reg_block", extra="", top="top_blk"):
+    (tmp_path / "main.sv").write_text(_SV_REG + extra + f"""
+class top_blk extends {parent};
+  {members}
+  function void build(); {body} endfunction
+endclass
+""")
+    soc = _write_map(tmp_path / "soc.xlsx", "soc", [["SUBMAP", "u", "0", "4K", "RAL", "main.sv", top]])
+    code, bag = run_map_doc(soc, tmp_path / "out", targets=["rdl"], strict=True)
+    assert code == 0, bag.format_text()
+    return (tmp_path / "out/rdl" / f"{top.replace(':', '__')}.rdl").read_text()
+
+
+@pytest.mark.parametrize(("statements", "offset"), [
+    ("int x=4; x=16;", 16),
+    ("int x=4; begin int x=16; end", 4),
+    ("int x=4; begin x+=4; end", 8),
+    ("int x=0; for(int i=0;i<3;i++) x+=4;", 12),
+    ("logic [7:0] x=16'h108;", 8),
+    ("localparam logic [7:0] A=4; localparam int x=$bits(A);", 8),
+    ("localparam logic [7:0] A=12'h110; localparam int x=A;", 16),
+])
+def test_ral_scope_and_typed_values(tmp_path, statements, offset):
+    text = _ral_view(tmp_path, statements + " default_map.add_reg(ctrl,x);")
+    assert f"ctrl @ 0x{offset:X};" in text
+
+
+@pytest.mark.parametrize("select", ["", "set_default_map(saved);"])
+def test_ral_map_reassignment_keeps_object_identity(tmp_path, select):
+    text = _ral_view(tmp_path, """
+        m=create_map("apb",0,4,UVM_LITTLE_ENDIAN);
+        saved=m;
+        m.add_reg(ctrl,0);
+        m=create_map("axi",0,4,UVM_LITTLE_ENDIAN);
+        m.add_reg(other,16);
+    """ + select, members="reg_t ctrl,other; uvm_reg_map m,saved;")
+    assert "ctrl @ 0x0;" in text and "other @" not in text
+
+
+def test_nonvirtual_base_helpers_are_statically_bound(tmp_path):
+    text = _ral_view(tmp_path, "super.build();", parent="base_blk", extra="""
+virtual class base_reg extends uvm_reg;
+  rand uvm_reg_field flag;
+  function new(string name); super.new(name,32,0); endfunction
+  function void setup(); flag.configure(this,8,0,"RW",0,0,1,1,0); endfunction
+  function void build(); setup(); endfunction
+endclass
+class child_reg extends base_reg;
+  function void setup(); flag.configure(this,16,0,"RW",0,0,1,1,0); endfunction
+endclass
+virtual class base_blk extends uvm_reg_block;
+  child_reg ctrl;
+  function void setup(); default_map.add_reg(ctrl,4); endfunction
+  function void build(); setup(); endfunction
+endclass
+""", members="function void setup(); default_map.add_reg(ctrl,16); endfunction")
+    assert "ctrl @ 0x4;" in text and "flag[7:0]" in text
+
+
+def test_nested_include_precedence_invalidates_cache(tmp_path):
+    for root in ("a", "b"):
+        (tmp_path / root / "sub").mkdir(parents=True)
+    (tmp_path / "b/sub/defs.svh").write_text("`define OFF 4\n")
+    (tmp_path / "main.sv").write_text('`include "sub/defs.svh"\n' + _SV_REG + """
+class top_blk extends uvm_reg_block;
+  reg_t ctrl;
+  function void build(); default_map.add_reg(ctrl,`OFF); endfunction
+endclass
+""")
+    (tmp_path / "ral.f").write_text("+incdir+a+b\nmain.sv\n")
+    soc = _write_map(tmp_path / "soc.xlsx", "soc", [["SUBMAP", "u", "0", "4K", "RAL", "ral.f"]])
+    out = tmp_path / "out"
+    assert run_map_doc(soc, out, targets=["rdl"])[0] == 0
+    assert "ctrl @ 0x4;" in (out / "rdl/top_blk.rdl").read_text()
+    (tmp_path / "a/sub/defs.svh").write_text("`define OFF 32\n")
+    assert run_map_doc(soc, out, targets=["rdl"])[0] == 0
+    assert "ctrl @ 0x20;" in (out / "rdl/top_blk.rdl").read_text()
+
+
+def test_nonsticky_interrupt_with_global_parity(tmp_path):
+    xlsx = _write_block(tmp_path / "ctrl.xlsx", "ctrl", [
+        ["INTR2", "0", "IRQ", "busy", "0", "NONSTICKY"],
+    ], parity=True)
+    code, bag, _ = run_block_gen(xlsx, tmp_path / "out", targets=["rdl", "rtl"], strict=True)
+    assert code == 0, bag.format_text()
+
+
+def test_template_verifies_crc_before_replace(tmp_path, monkeypatch):
+    from zipfile import ZipFile
+
+    output = tmp_path / "demo.xlsx"
+    output.write_bytes(b"previous")
+    monkeypatch.setattr(ZipFile, "testzip", lambda self: "xl/worksheets/sheet1.xml")
+    with pytest.raises(OSError, match="CRC"):
+        generate_block_template(output, overwrite=True)
+    assert output.read_bytes() == b"previous"
+
+
+def test_xlsx_transient_crc_read_and_real_corruption(tmp_path, monkeypatch):
+    from zipfile import BadZipFile
+
+    xlsx = generate_block_template(tmp_path / "demo.xlsx", with_examples=True)
+    load = openpyxl.load_workbook
+    failures = [True]
+
+    def flaky(*args, **kwargs):
+        if failures and failures.pop():
+            raise BadZipFile("Bad CRC-32 for file 'xl/worksheets/sheet1.xml'")
+        return load(*args, **kwargs)
+
+    monkeypatch.setattr(openpyxl, "load_workbook", flaky)
+    bag = DiagnosticBag()
+    assert build_block_ir(xlsx, load_access_map(), bag) is not None, bag.format_text()
+    failures.extend([True] * 5)
+    assert build_block_ir(xlsx, load_access_map(), bag) is None
+    assert "Bad CRC-32" in bag.format_text()
+
+
+def test_example_soc_ral_offsets_and_summary(tmp_path):
+    source = Path(__file__).resolve().parents[1] / "examples/inputs/soc.xlsx"
+    code, bag = run_map_doc(source, tmp_path, targets=["rdl", "summary"], strict=True, defines=["TIMER_BASE=64"])
+    assert code == 0, bag.format_text()
+    summary = (tmp_path / "soc_addr_map.md").read_text()
+    assert "0x40007000" in summary and "0x40007FFF" in summary
+    timer = (tmp_path / "rdl/timer_pkg__timer_block__apb.rdl").read_text()
+    assert "channel[2] @ 0x40 += 0x4;" in timer
+
+
+def test_virtual_helper_override_preserves_formal_width_on_assignment(tmp_path):
+    text = _ral_view(tmp_path, "super.build();", parent="base_blk", extra="""
+virtual class base_blk extends uvm_reg_block;
+  reg_t ctrl;
+  virtual function void setup(input logic [7:0] off); default_map.add_reg(ctrl,4); endfunction
+  function void build(); setup(16'h1fc); endfunction
+endclass
+""", members="""
+  function void setup(input logic [7:0] off);
+    off += 12;
+    default_map.add_reg(ctrl,off);
+  endfunction
+""")
+    assert "ctrl @ 0x8;" in text
+
+
+def test_edited_generated_files_survive_pruning(tmp_path):
+    out = tmp_path / "out"
+    first = _write_map(tmp_path / "first.xlsx", "first", [["MEM", "ram", "0", "4K"]])
+    second = _write_map(tmp_path / "second.xlsx", "second", [["MEM", "ram", "0", "4K"]])
+    assert run_map_doc(first, out, targets=["summary"])[0] == 0
+    edited = out / "first_addr_map.md"
+    edited.write_text("hand-edited")
+    assert run_map_doc(second, out, targets=["summary"])[0] == 0
+    assert edited.read_text() == "hand-edited"
+    assert not (out / "first_addr_map.csv").exists()

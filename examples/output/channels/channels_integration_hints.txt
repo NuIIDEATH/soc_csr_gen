@@ -1,0 +1,1 @@
+assign hwif_in.ERR_STAT.lost.next = hwif_out.ERR_RAW.lost.value & hwif_out.ERR_EN.lost.value;

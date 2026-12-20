@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast as py_ast
 import hashlib
 import itertools
 import json
@@ -73,7 +74,7 @@ _UVM_PREDEFINES: list[str] = [
     "uvm_field_int(ARG,FLAG)=",
     "uvm_field_object(ARG,FLAG)=",
 ]
-_RAL_CACHE_VERSION = "v4"
+_RAL_CACHE_VERSION = "v5"
 
 _SV_COMMENT_RE = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
 _SV_INT_RE = re.compile(r"^(\d+)?'([sS]?[bBoOdDhH])([0-9a-fA-F_]+)$")
@@ -224,6 +225,7 @@ class _BlockInfo:
     name: str
     members: dict[str, _BlockMember] = field(default_factory=dict)
     maps: dict[str, list[_MapItem]] = field(default_factory=dict)
+    map_names: dict[str, str] = field(default_factory=dict)
     map_aliases: dict[str, str] = field(default_factory=dict)
     map_n_bytes: dict[str, int] = field(default_factory=dict)
     map_byte_addr: dict[str, bool] = field(default_factory=dict)
@@ -248,6 +250,8 @@ class _ClassRaw:
     base_param_args: str | None = None
     desc: str = ""
     params: dict[str, int] = field(default_factory=dict)
+    virtual_methods: set[str] = field(default_factory=set)
+    param_types: dict[str, str] = field(default_factory=dict)
     param_defaults: dict[str, str | None] = field(default_factory=dict)
     extern_methods: dict[str, Any] = field(default_factory=dict)
 
@@ -317,6 +321,23 @@ def _parse_filelist(flist: Path, _visited: set[Path] | None = None) -> tuple[lis
     return sv_files, incdirs, defines
 
 
+class _SVInt(int):
+    """Keep the declared type when substituting a constant into a later SV expression."""
+
+    width: int
+    signed: bool
+
+    def __new__(cls, value: int, width: int, signed: bool) -> _SVInt:
+        if not 0 < width <= _MAX_SHIFT_BITS:
+            raise ValueError("invalid SV integer width")
+        value &= (1 << width) - 1
+        if signed and value >= 1 << (width - 1):
+            value -= 1 << width
+        result = super().__new__(cls, value)
+        result.width, result.signed = width, signed
+        return result
+
+
 def _parse_sv_literal_val(width_s: str | None, base_spec: str, digits_s: str) -> int:
     """Parse SV integer literal respecting bit width and signedness (H08)."""
     is_signed = base_spec.lower().startswith("s")
@@ -325,16 +346,14 @@ def _parse_sv_literal_val(width_s: str | None, base_spec: str, digits_s: str) ->
     val = int(digits_s.replace("_", ""), base)
     w = int(width_s) if width_s else (32 if is_signed else None)
     if w is not None and w > 0:
-        if w > _MAX_SHIFT_BITS:
-            raise ValueError(f"literal width {w} exceeds limit")
-        mask = (1 << w) - 1
-        val &= mask
-        if is_signed and (val & (1 << (w - 1))):
-            val -= 1 << w
+        return _SVInt(val, w, is_signed)
     return val
 
 
 def _fmt_sv_env_val(v: int) -> str:
+    if isinstance(v, _SVInt):
+        sign = "s" if v.signed else ""
+        return f"({v.width}'{sign}h{v & ((1 << v.width) - 1):X})"
     if -(1 << 31) <= v <= (1 << 31) - 1:
         return f"({v})"
     if v >= 0:
@@ -375,7 +394,77 @@ def _fold_sv_expression(expr: str) -> int | None:
             return None
     if value is None or getattr(value, "hasUnknown", True):
         return None
-    return int(value)
+    return _SVInt(int(value), value.bitWidth, value.isSigned)
+
+
+_SIMPLE_ARITH_RE = re.compile(r"^[0-9a-fA-FxX_\s()+*\-<>]+$")
+_UNSIGNED_SV_LIT_RE = re.compile(r"(?<!\w)(\d+)?'([hHdDbBoO])([0-9a-fA-F_]+)\b")
+_TYPEDEF_CAST_RE = re.compile(r"\b(?:[A-Za-z_]\w*::)*[A-Za-z_]\w*\s*'\s*\(")
+
+
+def _fast_eval_simple_arith(expr: str) -> int | None:
+    """Fast non-negative pure integer arithmetic path (+, -, *, <<, >>) avoiding pyslang Compilation."""
+    if "'" in expr:
+        narrow_lit = False
+
+        # Convert simple unsigned SV literals (e.g. 32'h100, 'h100) to Python int literals before AST eval.
+        # Narrow sized literals (< 32 bits) fall back to pyslang to preserve SV width truncation/wrap semantics.
+        def _sv_lit_to_py(m: re.Match[str]) -> str:
+            nonlocal narrow_lit
+            width_s = m.group(1)
+            if width_s is not None and int(width_s) < 32:
+                narrow_lit = True
+                return m.group(0)
+            base_ch = m.group(2).lower()
+            digits = m.group(3).replace("_", "")
+            base = {"h": 16, "d": 10, "b": 2, "o": 8}[base_ch]
+            try:
+                return str(int(digits, base))
+            except ValueError:
+                return m.group(0)
+
+        expr = _UNSIGNED_SV_LIT_RE.sub(_sv_lit_to_py, expr)
+        if narrow_lit:
+            return None
+    if "'" in expr or not _SIMPLE_ARITH_RE.match(expr):
+        return None
+    try:
+        tree = py_ast.parse(expr.replace("_", ""), mode="eval")
+    except SyntaxError:
+        return None
+
+    def _eval_node(node: py_ast.AST) -> int | None:
+        if isinstance(node, py_ast.Expression):
+            return _eval_node(node.body)
+        if isinstance(node, py_ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+            return node.value if node.value >= 0 else None
+        if isinstance(node, py_ast.UnaryOp) and isinstance(node.op, py_ast.UAdd):
+            return _eval_node(node.operand)
+        if isinstance(node, py_ast.BinOp):
+            left = _eval_node(node.left)
+            right = _eval_node(node.right)
+            if left is None or right is None:
+                return None
+            if isinstance(node.op, py_ast.Add):
+                return left + right
+            if isinstance(node.op, py_ast.Sub):
+                return (left - right) if left >= right else None
+            if isinstance(node.op, py_ast.Mult):
+                return left * right
+            if isinstance(node.op, py_ast.LShift):
+                if right < 0 or right > _MAX_SHIFT_BITS:
+                    return None
+                return left << right
+            if isinstance(node.op, py_ast.RShift):
+                if right < 0 or right > _MAX_SHIFT_BITS:
+                    return None
+                return left >> right
+        return None
+
+    result = _eval_node(tree)
+    if result is None or result >= (1 << 32):
+        return None
+    return result
 
 
 def _eval_sv_int(expr: str, env: dict[str, int], *, width: int | None = None) -> int | None:
@@ -407,7 +496,14 @@ def _eval_sv_int(expr: str, env: dict[str, int], *, width: int | None = None) ->
             return ident
 
         s = _SV_LIT_OR_IDENT_RE.sub(_repl_ident, s)
-        return _fold_sv_expression(s)
+        fast = _fast_eval_simple_arith(s)
+        if fast is not None:
+            return fast
+        res = _fold_sv_expression(s)
+        if res is None and _TYPEDEF_CAST_RE.search(s):
+            stripped = _TYPEDEF_CAST_RE.sub("(", s)
+            res = _fold_sv_expression(stripped)
+        return res
     except (ArithmeticError, ValueError, RuntimeError):
         return None
 
@@ -584,44 +680,38 @@ def _fold_array_items(items: list[_MapItem]) -> list[dict[str, Any]]:
     return out
 
 
-def _parse_param_decl(txt: str, env: dict[str, int]) -> None:
-    cleaned = _strip_sv_comments(txt)
-    cleaned = re.sub(r"^(?:(?:local|protected|static|const)\s+)+", "", cleaned).strip()
-    m = re.match(
-        r"^(?:localparam|parameter)\b(?:\s+(?:(?:int|integer|shortint|longint|byte|bit|logic|reg|unsigned|signed|[A-Za-z_][A-Za-z0-9_:]*)(?:\s*\[\s*[^\]]+\s*\])*|\[\s*[^\]]+\s*\]))*\s+([A-Za-z_].*?)\s*;$",
-        cleaned,
-        re.DOTALL,
-    )
-    if not m:
+_INT_WIDTHS = {"byte": 8, "shortint": 16, "int": 32, "integer": 32, "longint": 64, "time": 64,
+               "uvm_reg_addr_t": 64, "uvm_reg_data_t": 64, "bit": 1, "logic": 1, "reg": 1}
+
+
+def _typed_value(expr: str | int, type_text: str, env: dict[str, int]) -> int | None:
+    text = _strip_sv_comments(type_text)
+    words = text.partition("[")[0].split()
+    kind = next((w for w in words if w in _INT_WIDTHS), "")
+    width = _INT_WIDTHS.get(kind, 1 if "[" in text else 0)
+    for dim in re.findall(r"\[([^\]]+)\]", text):
+        bounds = _parse_dim_expr(dim, env)
+        if bounds is None:
+            return None
+        width *= abs(bounds[0] - bounds[1]) + 1
+        if width > _MAX_SHIFT_BITS:
+            return None
+    val = _eval_sv_int(expr, env, width=width) if isinstance(expr, str) else expr
+    if val is None or not width:
+        return val
+    signed = "signed" in words or ("unsigned" not in words and kind in ("byte", "shortint", "int", "integer", "longint"))
+    return _SVInt(val, width, signed)
+
+
+def _parse_param_decl(node: Any, env: dict[str, int]) -> None:
+    decl = getattr(node, "parameter", node)
+    if type(decl).__name__ != "ParameterDeclarationSyntax":
         return
-    # Split comma-separated declarators outside ()[]{}
-    body = m.group(1)
-    # If optional type consumed the first param name (e.g. untyped `localparam A = 1`), re-parse from after keyword
-    if "=" not in body:
-        m2 = re.match(r"^(?:localparam|parameter)\b\s+(.+?)\s*;$", cleaned, re.DOTALL)
-        if not m2:
-            return
-        body = m2.group(1)
-    parts: list[str] = []
-    cur: list[str] = []
-    depth = 0
-    for ch in body:
-        if ch in "([{":
-            depth += 1
-        elif ch in ")]}":
-            depth -= 1
-        elif ch == "," and depth == 0:
-            parts.append("".join(cur))
-            cur = []
-            continue
-        cur.append(ch)
-    parts.append("".join(cur))
-    for part in parts:
-        pm = re.match(r"^(?:.*?\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$", part.strip(), re.DOTALL)
-        if pm:
-            val = _eval_sv_int(pm.group(2), env)
+    for port in decl.declarators:
+        if hasattr(port, "name") and port.initializer:
+            val = _typed_value(str(port.initializer.expr), str(decl.type), env)
             if val is not None:
-                env[pm.group(1)] = val
+                env[port.name.valueText] = val
 
 
 def _split_top_level_range_colon(ds: str) -> tuple[str, str] | None:
@@ -745,7 +835,7 @@ def _collect_ast(
                 global_params[imp_sym] = p_map[imp_sym]
         return
     if nt == "ParameterDeclarationStatementSyntax" or nt == "ParameterDeclarationSyntax":
-        _parse_param_decl(str(node), global_params)
+        _parse_param_decl(node, global_params)
         return
     if nt == "FunctionDeclarationSyntax":
         # Check for out-of-class definition `function void my_cls::build();`
@@ -779,10 +869,19 @@ def _collect_ast(
         real_file = str(Path(real_file_raw).resolve()) if (real_file_raw and src_file != "<uvm_stub>" and Path(real_file_raw).exists()) else src_file
         desc = _extract_leading_comment(node.getFirstToken())
         defaults: dict[str, str | None] = {}
+        param_types: dict[str, str] = {}
+        virtual_methods = set()
+        for item in node.items:
+            if type(item).__name__ == "ClassMethodDeclarationSyntax" and any(
+                q.valueText == "virtual" for q in item.qualifiers
+            ):
+                proto = getattr(item.declaration, "prototype", item.declaration)
+                virtual_methods.add(proto.name.getLastToken().valueText)
         if node.parameters is not None:
             for declaration in node.parameters.declarations:
                 for port in getattr(declaration, "declarators", []):
                     if hasattr(port, "name"):
+                        param_types[port.name.valueText] = str(declaration.type)
                         defaults[port.name.valueText] = str(port.initializer.expr) if port.initializer else None
         classes[qname] = _ClassRaw(
             name=qname,
@@ -795,6 +894,8 @@ def _collect_ast(
             base_param_args=base_param_args,
             desc=desc,
             params=dict(global_params),
+            param_types=param_types,
+            virtual_methods=virtual_methods,
             param_defaults=defaults,
         )
         return
@@ -852,10 +953,9 @@ def _class_params(chain: list[_ClassRaw], overrides: dict[str, int] | None) -> d
         if child.base_param_args:
             child_eval_env = dict(child.params)
             for k, expr in child.param_defaults.items():
-                if k in per_cr_overrides[idx]:
-                    child_eval_env[k] = per_cr_overrides[idx][k]
-                elif expr is not None:
-                    v = _eval_sv_int(expr, child_eval_env)
+                arg = per_cr_overrides[idx].get(k, expr)
+                if arg is not None:
+                    v = _typed_value(arg, child.param_types[k], child_eval_env)
                     if v is not None:
                         child_eval_env[k] = v
             pos_p, named_p = _split_args(child.base_param_args)
@@ -879,18 +979,16 @@ def _class_params(chain: list[_ClassRaw], overrides: dict[str, int] | None) -> d
                 env[k] = v
         ovr = per_cr_overrides[idx]
         for name, expr in cr.param_defaults.items():
-            if name in ovr:
-                env[name] = ovr[name]
-                class_owned[name] = ovr[name]
-            elif expr is not None:
-                value = _eval_sv_int(expr, env)
+            arg = ovr.get(name, expr)
+            if arg is not None:
+                value = _typed_value(arg, cr.param_types[name], env)
                 if value is not None:
                     env[name] = value
                     class_owned[name] = value
         before_local = dict(env)
         for item in cr.node.items:
             if type(item).__name__ == "ClassPropertyDeclarationSyntax":
-                _parse_param_decl(str(item), env)
+                _parse_param_decl(item.declaration, env)
         for k, v in env.items():
             if k not in before_local or before_local[k] != v:
                 class_owned[k] = v
@@ -909,6 +1007,18 @@ def _iter_methods(cr: _ClassRaw) -> dict[str, Any]:
     for mname, decl in cr.extern_methods.items():
         methods[mname] = decl
     return methods
+
+
+def _find_helper_method(
+    chain: list[_ClassRaw], methods: dict[int, dict[str, Any]], caller: _ClassRaw, name: str,
+) -> tuple[_ClassRaw, Any] | None:
+    visible = chain[:next(i for i, cr in enumerate(chain) if cr is caller) + 1]
+    # Once declared virtual, an override remains virtual without repeating the keyword.
+    candidates = chain if any(name in cr.virtual_methods for cr in visible) else visible
+    for cr in reversed(candidates):
+        if name in methods[id(cr)]:
+            return cr, methods[id(cr)][name]
+    return None
 
 
 def _parse_for_header(stmt: Any, env: dict[str, int]) -> tuple[str, int, int, int] | None:
@@ -979,7 +1089,27 @@ def _unroll_statements(
     on_dynamic: Any,
     *,
     budget: list[int] | None = None,
+    local_types: dict[str, str] | None = None,
+    declared: set[str] | None = None,
 ) -> None:
+    if local_types is None:
+        local_types = {}
+    if declared is None:
+        declared = set()
+
+    def scoped(items: list[Any], bindings: dict[str, int]) -> None:
+        inner = {**env, **bindings}
+        shadowed = set(bindings)
+        _unroll_statements(
+            items, inner, member_dims, sm, st_file, on_call, on_dynamic, budget=budget,
+            local_types=dict(local_types), declared=shadowed,
+        )
+        for name in local_types.keys() - shadowed:
+            if name in inner:
+                env[name] = inner[name]
+            else:
+                env.pop(name, None)
+
     if budget is None:
         budget = [0]
     for st in stmts:
@@ -994,26 +1124,48 @@ def _unroll_statements(
         st_file = str(Path(st_file_raw).resolve()) if st_file_raw else src_file
         if st_type == "ExpressionStatementSyntax":
             txt_clean = _strip_sv_comments(str(st))
-            if txt_clean:
-                on_call(txt_clean, env, line, st_file, _extract_leading_comment(st.getFirstToken()))
+            assignment = re.fullmatch(r"(\w+)\s*([+*/%&|^-]|<<|>>)?=\s*(.+);", txt_clean, re.DOTALL)
+            inc = re.fullmatch(r"(?:(\+\+|--)\s*(\w+)|(\w+)\s*(\+\+|--))\s*;", txt_clean)
+            if assignment and assignment[1] in local_types:
+                name, op, rhs = assignment.groups()
+                expr = f"{name} {op} ({rhs})" if op else rhs
+            elif inc and (inc[2] or inc[3]) in local_types:
+                name = inc[2] or inc[3]
+                expr = f"{name} {(inc[1] or inc[4])[0]} 1"
+            else:
+                if txt_clean:
+                    on_call(txt_clean, env, line, st_file, _extract_leading_comment(st.getFirstToken()))
+                continue
+            val = _typed_value(expr, local_types[name], env)
+            if val is None:
+                env.pop(name, None)
+                on_dynamic(line, st_file, f"无法静态求值的局部变量赋值 {txt_clean}")
+            else:
+                env[name] = val
         elif st_type == "ParameterDeclarationStatementSyntax":
-            _parse_param_decl(str(st), env)
+            _parse_param_decl(st, env)
+            declared.update(p.name.valueText for p in st.parameter.declarators if hasattr(p, "name"))
         elif st_type == "DataDeclarationSyntax":
-            # R8: Handle local variable declarations with initializers (e.g. `uvm_reg_map m = create_map(...);` or `int step = 4;`)
-            for decl in getattr(st, "declarators", []):
-                if hasattr(decl, "name") and getattr(decl, "initializer", None) is not None:
-                    vname = decl.name.valueText
-                    init_expr = _strip_sv_comments(str(decl.initializer.expr))
-                    if re.search(r"\bcreate_map\s*\(", init_expr):
-                        on_call(f"{vname} = {init_expr};", env, line, st_file, _extract_leading_comment(st.getFirstToken()))
+            type_text = _strip_sv_comments(str(st.type))
+            for decl in st.declarators:
+                if not hasattr(decl, "name"):
+                    continue
+                name = decl.name.valueText
+                declared.add(name)
+                env.pop(name, None)
+                local_types.pop(name, None)
+                if any(w in _INT_WIDTHS for w in type_text.partition("[")[0].split()):
+                    local_types[name] = type_text
+                if decl.initializer is not None:
+                    expr = _strip_sv_comments(str(decl.initializer.expr))
+                    val = _typed_value(expr, type_text, env)
+                    if val is not None:
+                        env[name] = val
+                        local_types[name] = type_text
                     else:
-                        iv = _eval_sv_int(init_expr, env)
-                        if iv is not None:
-                            env[vname] = iv
-                        else:
-                            on_call(f"{vname} = {init_expr};", env, line, st_file, _extract_leading_comment(st.getFirstToken()))
+                        on_call(f"{name} = {expr};", env, line, st_file, _extract_leading_comment(st.getFirstToken()))
         elif st_type == "BlockStatementSyntax":
-            _unroll_statements(list(st.items), env, member_dims, sm, st_file, on_call, on_dynamic, budget=budget)
+            scoped(list(st.items), {})
         elif st_type == "ForLoopStatementSyntax":
             hdr = _parse_for_header(st, env)
             if hdr is None:
@@ -1026,9 +1178,7 @@ def _unroll_statements(
                 continue
             body_stmts = [st.statement]
             for idx_val in rng:
-                sub_env = dict(env)
-                sub_env[var] = idx_val
-                _unroll_statements(body_stmts, sub_env, member_dims, sm, st_file, on_call, on_dynamic, budget=budget)
+                scoped(body_stmts, {var: idx_val})
                 if budget[0] > _MAX_TOTAL_UNROLL:
                     return
         elif st_type == "ForeachLoopStatementSyntax":
@@ -1044,10 +1194,7 @@ def _unroll_statements(
                     ranges = [_dim_range(d) for _, d in active_pairs]
                     var_names = [v_n for v_n, _ in active_pairs]
                     for idx_tuple in itertools.product(*ranges):
-                        sub_env = dict(env)
-                        for v_n, i_v in zip(var_names, idx_tuple, strict=True):
-                            sub_env[v_n] = i_v
-                        _unroll_statements([st.statement], sub_env, member_dims, sm, st_file, on_call, on_dynamic, budget=budget)
+                        scoped([st.statement], dict(zip(var_names, idx_tuple, strict=True)))
                         if budget[0] > _MAX_TOTAL_UNROLL:
                             return
                 else:
@@ -1123,15 +1270,23 @@ def _parse_member_declarations(
     return results
 
 
+def _formal_types(method: Any) -> dict[str, str]:
+    ports = method.prototype.portList
+    if ports is None:
+        return {}
+    return {p.declarator.name.valueText: str(p.dataType) for p in ports.ports if hasattr(p, "declarator")}
+
+
 def _bind_helper_args(method: Any, args: str, caller: dict[str, int], params: dict[str, int]) -> dict[str, int] | None:
     """Evaluate actuals in caller scope, defaults in the callee's scope."""
     pos, named = _split_args(args)
     port_list = method.prototype.portList
-    ports = [p.declarator for p in port_list.ports if hasattr(p, "declarator")] if port_list else []
+    ports = [p for p in port_list.ports if hasattr(p, "declarator")] if port_list else []
     if len(pos) > len(ports):
         return None
     frame = dict(params)
-    for idx, port in enumerate(ports):
+    for idx, formal in enumerate(ports):
+        port = formal.declarator
         name = port.name.valueText
         if idx < len(pos):
             value = _eval_sv_int(pos[idx], caller)
@@ -1143,7 +1298,10 @@ def _bind_helper_args(method: Any, args: str, caller: dict[str, int], params: di
             return None
         if value is None:
             return None
-        frame[name] = value
+        bound = _typed_value(value, str(formal.dataType), frame)
+        if bound is None:
+            return None
+        frame[name] = bound
     return None if named else frame
 
 
@@ -1192,14 +1350,6 @@ def _parse_reg_class(
                             ri.width = wv
                             ri.has_explicit_width = True
 
-    def _find_helper_method(mname: str) -> tuple[_ClassRaw, Any] | None:
-        # R6: Virtual dispatch starts from the most-derived concrete class (chain[-1])
-        for cand in reversed(chain):
-            ms = all_methods_by_cr.get(id(cand), {})
-            if mname in ms:
-                return cand, ms[mname]
-        return None
-
     call_stack: set[tuple[int, str]] = set()
     budget = [0]
 
@@ -1239,7 +1389,7 @@ def _parse_reg_class(
                 return
             callee = _strip_this(cm.group(1))
             if "." not in callee:
-                helper = _find_helper_method(callee)
+                helper = _find_helper_method(chain, all_methods_by_cr, target_cr, callee)
                 if helper is not None:
                     bindings = _bind_helper_args(helper[1], cm.group(2), env, merged_params)
                     if bindings is None:
@@ -1320,6 +1470,7 @@ def _parse_reg_class(
                 on_call,
                 on_dyn,
                 budget=budget,
+                local_types=_formal_types(methods[method_name]),
             )
         finally:
             call_stack.discard(frame)
@@ -1421,14 +1572,6 @@ def _parse_block_class(
                             desc=comment,
                         )
 
-    def _find_helper_method(mname: str) -> tuple[_ClassRaw, Any] | None:
-        # R6: Virtual dispatch starts from the most-derived concrete class (chain[-1])
-        for cand in reversed(chain):
-            ms = all_methods_by_cr.get(id(cand), {})
-            if mname in ms:
-                return cand, ms[mname]
-        return None
-
     call_stack: set[tuple[int, str]] = set()
     budget = [0]
     created_map_count = [0]
@@ -1463,21 +1606,13 @@ def _parse_block_class(
         # R8: Avoid merging two distinct create_map calls assigned to the same variable
         created_map_count[0] += 1
         map_label = _strip_quotes(name_s) if name_s else ""
-        if map_var in bi.maps:
-            slot = (
-                map_label
-                if (map_label and map_label not in bi.maps)
-                else f"{map_var}__map{created_map_count[0]}"
-            )
-            bi.maps[slot] = []
-            bi.map_aliases[map_var] = slot
-        else:
-            slot = map_var
-            bi.map_aliases.pop(map_var, None)
-            bi.maps[slot] = []
-        if map_label and map_label != slot and map_label not in bi.maps:
-            bi.map_aliases[map_label] = slot
-
+        # Handles can be reassigned. Saved aliases must retain the original map object.
+        slot = f"@map{created_map_count[0]}"
+        bi.maps[slot] = []
+        bi.map_names[slot] = map_var
+        bi.map_aliases[map_var] = slot
+        if map_label:
+            bi.map_aliases.setdefault(map_label, slot)
         if bi.first_created_map is None:
             bi.first_created_map = slot
             if map_var != "default_map":
@@ -1554,7 +1689,7 @@ def _parse_block_class(
                         bi.explicit_default_map = resolved_m
                 return
             if "." not in callee:
-                helper = _find_helper_method(callee)
+                helper = _find_helper_method(chain, all_methods_by_cr, target_cr, callee)
                 if helper is not None:
                     bindings = _bind_helper_args(helper[1], cm.group(2), env, merged_params)
                     if bindings is None:
@@ -1702,6 +1837,7 @@ def _parse_block_class(
                 on_call,
                 on_dyn,
                 budget=budget,
+                local_types=_formal_types(methods[method_name]),
             )
         finally:
             call_stack.discard(frame)
@@ -1947,7 +2083,7 @@ def _render_ral_rdl(
         # H11: Resolve map alias BEFORE checking membership & caching; reject missing explicit submap
         resolved_req = _resolve_map_alias(bi, map_name) if map_name else None
         if map_name and map_name != "default_map" and resolved_req not in bi.maps:
-            avail = sorted(set(bi.maps.keys()) | set(bi.map_aliases.keys()))
+            avail = sorted((set(bi.maps) - set(bi.map_names)) | set(bi.map_aliases))
             bag.error(
                 "E502_IMPORT_FAILED",
                 SourceLoc(file=ref_file, row=ref_line, context=bname),
@@ -1965,7 +2101,7 @@ def _render_ral_rdl(
         desired = (
             f"{safe_bname}__t"
             if (not map_name or eff_map == bi.default_map)
-            else f"{safe_bname}__{_safe_rdl_type_ident(eff_map)}__t"
+            else f"{safe_bname}__{_safe_rdl_type_ident(bi.map_names.get(eff_map, eff_map))}__t"
         )
         rdl_tname = _alloc_type_name(desired)
         emitted_blocks[key] = rdl_tname
@@ -2097,25 +2233,22 @@ def import_ral_to_rdl(
     req_block: str | None = None
     req_map: str | None = None
     if top_name:
-        if ":" in top_name:
-            req_block, req_map = (p.strip() for p in top_name.split(":", 1))
-        else:
-            req_block = top_name.strip()
+        parts = re.split(r"(?<!:):(?!:)", top_name, maxsplit=1)
+        req_block = parts[0].strip()
+        if len(parts) == 2:
+            req_map = parts[1].strip()
 
     digest = _hash_files(sv_files, incdirs, all_defs, top_name)
     cdir = Path(cache_dir) / "ral"
     meta_path = cdir / f"{digest}.meta.json"
 
-    def _snapshot_incdirs(dirs: list[str]) -> dict[str, list[str]]:
-        snap: dict[str, list[str]] = {}
-        for d in dirs:
-            dp = Path(d)
-            if dp.is_dir():
-                try:
-                    snap[str(dp.resolve())] = sorted(p.name for p in dp.iterdir() if p.is_file())
-                except OSError:
-                    snap[d] = []
-        return snap
+    def _snapshot_incdirs(deps: dict[str, str]) -> list[str]:
+        # Check the same relative include paths in all search roots, including
+        # higher-priority directories that didn't contain the file last time.
+        paths = {Path(name) for name in deps}
+        roots = {Path(d).resolve() for d in incdirs} | {p.parent for p in paths}
+        names = {p.relative_to(root) for p in paths for root in roots if p.is_relative_to(root)}
+        return sorted(str(root / name) for root in roots for name in names if (root / name).is_file())
 
     # Real SHA-256 cache lookup (verifies version, location, mandatory RDL hash, dep hashes, and incdir entries)
     if meta_path.exists():
@@ -2134,7 +2267,7 @@ def import_ral_to_rdl(
             if not isinstance(expected_sha, str) or not expected_sha:
                 raise ValueError("missing rdl_sha256")
             deps_ok = cached_rdl.is_file() and hashlib.sha256(cached_rdl.read_bytes()).hexdigest() == expected_sha
-            if deps_ok and meta.get("incdir_files") != _snapshot_incdirs(incdirs):
+            if deps_ok and meta.get("incdir_files") != _snapshot_incdirs(meta["dep_hashes"]):
                 deps_ok = False
             if deps_ok:
                 for dep_path_s, dep_hash in meta.get("dep_hashes", {}).items():
@@ -2283,7 +2416,7 @@ def import_ral_to_rdl(
         top_bi = blocks[top_block_name]
         resolved_req_map = _resolve_map_alias(top_bi, req_map)
         if resolved_req_map not in top_bi.maps:
-            avail = sorted(set(top_bi.maps.keys()) | set(top_bi.map_aliases.keys()))
+            avail = sorted((set(top_bi.maps) - set(top_bi.map_names)) | set(top_bi.map_aliases))
             bag.error(
                 "E502_IMPORT_FAILED",
                 loc,
@@ -2293,6 +2426,33 @@ def import_ral_to_rdl(
                 import_chain=import_chain,
             )
             return None
+
+    # 4.3: Warn if top block has no parsed maps while defining non-new methods (including inherited & extern)
+    top_bi_check = blocks[top_block_name]
+    if not top_bi_check.maps:
+        other_methods: list[str] = []
+        top_cr = classes.get(top_block_name)
+        if top_cr is not None:
+            cur_cr: _ClassRaw | None = top_cr
+            seen_chain: set[str] = set()
+            while cur_cr is not None and cur_cr.name not in seen_chain:
+                seen_chain.add(cur_cr.name)
+                for mname in _iter_methods(cur_cr):
+                    if mname and mname != "new" and mname not in other_methods:
+                        other_methods.append(mname)
+                if cur_cr.base_name:
+                    base_key = _resolve_class_key(cur_cr.base_name, cur_cr.pkg_name, classes)
+                    cur_cr = classes.get(base_key) if base_key else None
+                else:
+                    cur_cr = None
+        if other_methods:
+            bag.warn(
+                "W503_RAL_DYNAMIC_BRANCH",
+                loc,
+                f"顶层 RAL block '{top_block_name}' 未解析到任何 uvm_reg_map（检测到类内方法: {', '.join(other_methods)}）。",
+                hint="请确认建表逻辑是否在自定义方法名中调用，或是否需要通过 -D 传入条件编译宏。",
+                import_chain=import_chain,
+            )
 
     raw_top = f"{top_block_name}__{req_map}" if req_map else top_block_name
     emitted_top_name = _safe_rdl_type_ident(raw_top)
@@ -2348,7 +2508,7 @@ def import_ral_to_rdl(
             "rdl_path": str(out_rdl.resolve()),
             "rdl_sha256": hashlib.sha256(rdl_text.encode("utf-8")).hexdigest(),
             "dep_hashes": dep_hashes,
-            "incdir_files": _snapshot_incdirs(incdirs),
+            "incdir_files": _snapshot_incdirs(dep_hashes),
             "warnings": new_warnings,
         },
         ensure_ascii=False,

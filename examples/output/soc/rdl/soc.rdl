@@ -1,0 +1,60 @@
+// @src: inputs/soc.xlsx|Sheet1|2|B|addrmap soc
+addrmap soc {
+    name = "soc";
+
+    desc = "soc address map";
+
+
+    // @src: inputs/soc.xlsx|Sheet1|6|B|u_vision
+
+    vision u_vision @ 0x40000000;
+
+    u_vision->desc = "Image processing";
+
+
+
+    // @src: inputs/soc.xlsx|Sheet1|7|B|u_access
+
+    access_demo u_access @ 0x40001000;
+
+    u_access->desc = "Field access examples";
+
+
+
+    // @src: inputs/soc.xlsx|Sheet1|8|B|u_channels
+
+    channels u_channels @ 0x40002000;
+
+    u_channels->desc = "Channel control";
+
+
+
+    // @src: inputs/soc.xlsx|Sheet1|9|B|future
+
+    external mem {
+        desc = "Reserved for future expansion";
+        mementries = 1024;
+        memwidth = 32;
+        sw = r;
+    } future @ 0x40003000;
+
+
+    // @src: inputs/soc.xlsx|Sheet1|10|B|u_periph
+
+    peripherals u_periph @ 0x40004000;
+
+    u_periph->desc = "Peripheral subsystem";
+
+
+
+    // @src: inputs/soc.xlsx|Sheet1|11|B|sram
+
+    external mem {
+        desc = "On-chip SRAM";
+        mementries = 8192;
+        memwidth = 32;
+        sw = rw;
+    } sram @ 0x40008000;
+
+
+};

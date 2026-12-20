@@ -16,6 +16,7 @@ from .models import (
     ScopeItem,
     SignalNode,
 )
+from .syntax import RESET_ALL_ONES, SV_KEYWORDS
 
 OFFICIAL_UDPS = frozenset(
     {
@@ -144,6 +145,23 @@ def _validate_reg_fields(
         )
 
     non_rsvd = [f for f in reg.fields if not f.is_reserved]
+    if reg.name in SV_KEYWORDS:
+        bag.warn(
+            "W005_SV_KEYWORD",
+            reg.cell_locs.get("regname", reg.loc),
+            f"寄存器名 '{reg.name}' 命中 SystemVerilog 保留关键字，生成 RTL/UVM 时可能冲突。",
+            raw_value=reg.name,
+            hint="建议改用非 SystemVerilog 关键字的命名（如添加后缀）。",
+        )
+    for fn in non_rsvd:
+        if fn.name in SV_KEYWORDS:
+            bag.warn(
+                "W005_SV_KEYWORD",
+                fn.cell_locs.get("name", fn.loc),
+                f"字段名 '{fn.name}' 命中 SystemVerilog 保留关键字，生成 RTL/UVM 时可能冲突。",
+                raw_value=fn.name,
+                hint="建议改用非 SystemVerilog 关键字的命名（如添加后缀）。",
+            )
     if not non_rsvd:
         bag.error(
             "E012_BAD_SYNTAX",
@@ -155,7 +173,7 @@ def _validate_reg_fields(
     if reg.regwidth is not None and not _is_valid_width(reg.regwidth):
         bag.error(
             "E012_BAD_SYNTAX",
-            reg.cell_locs.get("props", reg.loc),
+            reg.cell_locs.get("prop:regwidth", reg.cell_locs.get("props", reg.loc)),
             f"寄存器 '{reg.name}' 的 regwidth ({reg.regwidth}) 必须是 >= 8 的 2 的幂。",
             raw_value=str(reg.regwidth),
             hint="合法值示例: 8, 16, 32, 64, 128。",
@@ -163,7 +181,7 @@ def _validate_reg_fields(
     if reg.accesswidth is not None and not _is_valid_width(reg.accesswidth):
         bag.error(
             "E012_BAD_SYNTAX",
-            reg.cell_locs.get("props", reg.loc),
+            reg.cell_locs.get("prop:accesswidth", reg.cell_locs.get("props", reg.loc)),
             f"寄存器 '{reg.name}' 的 accesswidth ({reg.accesswidth}) 必须是 >= 8 的 2 的幂。",
             raw_value=str(reg.accesswidth),
             hint="合法值示例: 8, 16, 32, 64。",
@@ -194,7 +212,7 @@ def _validate_reg_fields(
         if explicit_aw is not None:
             bag.error(
                 "E012_BAD_SYNTAX",
-                reg.cell_locs.get("props", reg.loc),
+                reg.cell_locs.get("prop:accesswidth", reg.cell_locs.get("props", reg.loc)),
                 f"寄存器 '{reg.name}' 显式指定的 accesswidth ({eff_aw}) 不能大于 regwidth ({eff_rw})。",
                 raw_value=f"regwidth={eff_rw};accesswidth={eff_aw}",
             )
@@ -263,8 +281,22 @@ def _validate_reg_fields(
                 hint=hint,
             )
 
-        # Reset validation (use bit_length to avoid huge 1<<width allocation)
+        # Reset validation (expand '1 to all-ones before range/policy checks, bounded to avoid OOM)
         width = max(1, fn.msb - fn.lsb + 1)
+        if fn.reset_val == RESET_ALL_ONES:
+            if width <= eff_rw and width <= 1024:
+                fn.reset_val = (1 << width) - 1
+            elif width <= eff_rw:
+                bag.error(
+                    "E103_RESET_INVALID",
+                    fn.cell_locs.get("reset", fn.loc),
+                    f"字段 '{fn.name}' ({width}-bit) 位宽超过 1024-bit，不支持 '1 全 1 展开。",
+                    raw_value=fn.reset_raw,
+                    hint="请改用显式数值或缩小字段位宽。",
+                )
+                fn.reset_val = None
+            else:
+                fn.reset_val = 0
         if fn.reset_val is not None:
             if fn.reset_val.bit_length() > width:
                 max_hint = f"0x{(1 << width) - 1:x}" if width <= 64 else f"2^{width}-1"
@@ -286,8 +318,8 @@ def _validate_reg_fields(
 
         if acc_spec is not None:
             pol = acc_spec.reset_policy
-            # EXT_REG (e.g., FIFO) relaxes required -> optional
-            if reg.external and pol == "required":
+            # EXT_REG / REGFILE(external) relaxes required -> optional
+            if (reg.external or in_external) and pol == "required":
                 pol = "optional"
             if pol == "required" and fn.reset_val is None:
                 bag.error(
@@ -346,6 +378,28 @@ def _validate_reg_fields(
         if parity_default and "paritycheck" in fn.unset_props:
             fn.rdl_props["paritycheck"] = False
             fn.unset_props.discard("paritycheck")
+
+        # 1.9: paritycheck on a field with local storage requires an explicit reset value
+        eff_parity = fn.rdl_props.get("paritycheck") is True or (
+            parity_default and fn.rdl_props.get("paritycheck") is not False and "paritycheck" not in fn.unset_props
+        )
+        is_pure_wire = (
+            sw_p == "r"
+            and hw_p == "w"
+            and not has_we
+            and not fn.rdl_props.get("hwset")
+            and not fn.rdl_props.get("hwclr")
+            and not fn.rdl_props.get("counter")
+            and fn.intr_mod in (None, "nonsticky intr")
+        )
+        if eff_parity and not reg.external and not in_external and not is_pure_wire and fn.reset_val is None:
+            bag.error(
+                "E103_RESET_INVALID",
+                fn.cell_locs.get("reset", fn.loc),
+                f"字段 '{fn.name}' 开启了 paritycheck 且包含本地存储，必须指定复位值。",
+                raw_value=fn.reset_raw,
+                hint="请填写 Reset 值（如 0），或在 RDL_Props 中添加 !paritycheck 关闭该字段校验。",
+            )
 
 
 def _collect_udps(block: BlockIR) -> None:
@@ -439,6 +493,14 @@ def _validate_scope(
 
     for item in items:
         if isinstance(item, SignalNode):
+            if item.name in SV_KEYWORDS:
+                bag.warn(
+                    "W005_SV_KEYWORD",
+                    item.loc,
+                    f"信号名 '{item.name}' 命中 SystemVerilog 保留关键字，生成 RTL 时可能冲突。",
+                    raw_value=item.name,
+                    hint="建议改用非 SystemVerilog 关键字的命名（如添加后缀）。",
+                )
             if item.name in seen_names:
                 bag.error(
                     "E003_DUPLICATE_NAME",
@@ -574,6 +636,14 @@ def _validate_scope(
             concrete_cursor = max(concrete_cursor, addr + total_size)
 
         elif isinstance(item, MemNode):
+            if item.name in SV_KEYWORDS:
+                bag.warn(
+                    "W005_SV_KEYWORD",
+                    item.cell_locs.get("regname", item.loc),
+                    f"存储器名 '{item.name}' 命中 SystemVerilog 保留关键字，生成 RTL/UVM 时可能冲突。",
+                    raw_value=item.name,
+                    hint="建议改用非 SystemVerilog 关键字的命名（如添加后缀）。",
+                )
             # SystemRDL 2.0: mem word stride is next power-of-2 >= ceil(memwidth / 8)
             word_bytes = _next_pow2(max(1, math.ceil(item.memwidth / 8)))
             total_size = item.entries * word_bytes
@@ -617,6 +687,14 @@ def _validate_scope(
                 cursor = max(cursor, addr + item.size_bytes)
 
         elif isinstance(item, RegFileNode):
+            if item.name in SV_KEYWORDS:
+                bag.warn(
+                    "W005_SV_KEYWORD",
+                    item.cell_locs.get("regname", item.loc),
+                    f"REGFILE 名 '{item.name}' 命中 SystemVerilog 保留关键字，生成 RTL/UVM 时可能冲突。",
+                    raw_value=item.name,
+                    hint="建议改用非 SystemVerilog 关键字的命名（如添加后缀）。",
+                )
             has_rf_addr = any(
                 isinstance(ch, (RegNode, MemNode, RegFileNode)) or (isinstance(ch, RsvdNode) and ch.mode != "gap")
                 for ch in item.children

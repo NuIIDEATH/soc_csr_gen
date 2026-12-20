@@ -2,25 +2,23 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import openpyxl
-
 from csr_gen.diagnostics import DiagnosticBag
-from csr_gen.loader import load_sheet
+from csr_gen.loader import load_sheet, load_workbook_checked
 from csr_gen.map_parser import parse_map_sheet
 from csr_gen.map_runner import run_map_doc
-from csr_gen.template_gen import generate_map_template
+from csr_gen.template_gen import generate_map_template, save_workbook_atomic
 
 
 def _make_map(path: Path, module_name: str, rows: list[list[str]]) -> Path:
     generate_map_template(path, module_name=module_name)
-    wb = openpyxl.load_workbook(path)
+    wb = load_workbook_checked(path)
     ws = wb["Sheet1"]
     for i, vals in enumerate(rows):
         r = 6 + i
         for c, v in enumerate(vals, start=1):
             if v != "":
                 ws.cell(r, c, v)
-    wb.save(path)
+    save_workbook_atomic(wb, path, overwrite=True)
     return path
 
 
@@ -148,7 +146,7 @@ def test_batch_c_array_submap_shared_submap_hyphen_ipxact_dup_module_and_include
     (tmp_path / "inc_defs.rdl").write_text("// included file\n", encoding="utf-8")
     inc_blk = tmp_path / "inc_blk.xlsx"
     generate_block_template(inc_blk, module_name="inc_blk")
-    wb = openpyxl.load_workbook(inc_blk)
+    wb = load_workbook_checked(inc_blk)
     ws = wb["Sheet1"]
     ws.cell(11, 1, "INCLUDE")
     ws.cell(11, 3, "inc_defs.rdl")
@@ -159,7 +157,7 @@ def test_batch_c_array_submap_shared_submap_hyphen_ipxact_dup_module_and_include
     ws.cell(12, 5, "[0]")
     ws.cell(12, 6, "RW")
     ws.cell(12, 7, "0")
-    wb.save(inc_blk)
+    save_workbook_atomic(wb, inc_blk, overwrite=True)
     code_inc, bag_inc, _ = run_block_gen(inc_blk, tmp_path / "inc_out", targets=["rdl", "rtl"])
     assert code_inc == 0, bag_inc.format_text(color=False)
     assert (tmp_path / "inc_out" / "rtl" / "inc_blk_hwif.rpt").exists()
@@ -229,7 +227,7 @@ def test_batch_c_array_submap_shared_submap_hyphen_ipxact_dup_module_and_include
     for d in (d1, d2):
         p = d / "dup.xlsx"
         generate_block_template(p, module_name="same_mod")
-        wb2 = openpyxl.load_workbook(p)
+        wb2 = load_workbook_checked(p)
         ws2 = wb2["Sheet1"]
         ws2.cell(11, 1, "REG")
         ws2.cell(11, 2, "0x0")
@@ -238,7 +236,7 @@ def test_batch_c_array_submap_shared_submap_hyphen_ipxact_dup_module_and_include
         ws2.cell(11, 5, "[0]")
         ws2.cell(11, 6, "RW")
         ws2.cell(11, 7, "0")
-        wb2.save(p)
+        save_workbook_atomic(wb2, p, overwrite=True)
     dup_map = _make_map(
         tmp_path / "dup_map.xlsx",
         "dup_map",
