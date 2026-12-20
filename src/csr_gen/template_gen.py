@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import tempfile
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from openpyxl.worksheet.datavalidation import DataValidation
 from .block_parser import VALID_CPUIFS, VALID_RST_STYLES
 from .config import AccessMapConfig, load_access_map
 from .loader import BLOCK_CANONICAL_COLS, MAP_CANONICAL_COLS
+from .syntax import is_valid_module_ident
 
 BLOCK_KIND_OPTIONS = [
     "REG",
@@ -129,6 +131,17 @@ def _save_workbook_atomic(wb: openpyxl.Workbook, out: Path, *, overwrite: bool =
     return out
 
 
+def _sanitize_default_module(stem: str) -> str:
+    """Sanitize a filename stem into a valid SystemRDL & SystemVerilog module identifier."""
+    cleaned = re.sub(r"[^A-Za-z0-9_]", "_", stem).strip("_") or "csr_mod"
+    if cleaned[0].isdigit():
+        cleaned = f"m_{cleaned}"
+    ok, _ = is_valid_module_ident(cleaned)
+    if not ok:
+        cleaned = f"{cleaned}_mod"
+    return cleaned
+
+
 def generate_block_template(
     output_path: str | Path,
     *,
@@ -143,7 +156,7 @@ def generate_block_template(
         raise ValueError(f"输出文件必须以 .xlsx 结尾: {out}")
     if out.exists() and not overwrite:
         raise FileExistsError(f"目标文件已存在（如需覆盖请使用 --force）: {out}")
-    stem = module_name or out.stem
+    stem = module_name or _sanitize_default_module(out.stem)
 
     wb = openpyxl.Workbook()
     ws = wb.active
@@ -332,7 +345,7 @@ def generate_map_template(
         raise ValueError(f"输出文件必须以 .xlsx 结尾: {out}")
     if out.exists() and not overwrite:
         raise FileExistsError(f"目标文件已存在（如需覆盖请使用 --force）: {out}")
-    stem = module_name or out.stem
+    stem = module_name or _sanitize_default_module(out.stem)
 
     wb = openpyxl.Workbook()
     ws = wb.active

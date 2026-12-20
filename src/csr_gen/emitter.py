@@ -60,17 +60,34 @@ def _src_comment(loc: SourceLoc, ctx: str | None = None, indent: str = "") -> st
     return f"{indent}{format_src_marker(loc, ctx)}"
 
 
+def _is_single_quoted_literal(v: str) -> bool:
+    if len(v) < 2 or v[0] != '"' or v[-1] != '"':
+        return False
+    escaped = False
+    for ch in v[1:-1]:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if ch == '"':
+            return False
+    return not escaped
+
+
 def _fmt_prop_line(k: str, v: str | bool, indent: str) -> str:
+    if k in ("name", "desc"):
+        sv = ("true" if v else "false") if isinstance(v, bool) else v
+        # Preserve internal escapes only when user wrote a single balanced quoted string literal
+        if _is_single_quoted_literal(sv):
+            norm_inner = sv[1:-1].replace("\r\n", "\n").replace("\r", "\n")
+            return f'{indent}{k} = "{norm_inner}";'
+        return f'{indent}{k} = "{escape_rdl_str(sv)}";'
     if isinstance(v, bool):
         return f"{indent}{k} = {'true' if v else 'false'};"
     if v in ("true", "false") and k in _BOOL_FLAG_PROPS:
         return f"{indent}{k} = {v};"
-    if k in ("name", "desc"):
-        # If user already wrote a quoted string in RDL_Props, preserve internal escapes and only normalize newlines
-        if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
-            norm_inner = v[1:-1].replace("\r\n", "\n").replace("\r", "\n")
-            return f'{indent}{k} = "{norm_inner}";'
-        return f'{indent}{k} = "{escape_rdl_str(v)}";'
     return f"{indent}{k} = {v};"
 
 

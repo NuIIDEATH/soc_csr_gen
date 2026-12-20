@@ -17,8 +17,6 @@ from peakrdl_uvm import UVMExporter
 from systemrdl import RDLCompileError
 from systemrdl.component import Addrmap
 from systemrdl.node import AddrmapNode
-from systemrdl.node import MemNode as RdlMemNode
-from systemrdl.node import RegNode as RdlRegNode
 
 from .config import AccessMapConfig, load_access_map
 from .diagnostics import DiagnosticBag, SourceLoc, SourceMap, format_src_marker
@@ -27,7 +25,8 @@ from .importers.ipxact_importer import import_ipxact_into_compiler, prepare_ipxa
 from .loader import load_sheet
 from .map_parser import parse_map_sheet
 from .models import MapEntry, MapIR
-from .runner import build_block_ir_from_sheet, make_compiler
+from .publish import publish_outputs
+from .runner import build_block_ir_from_sheet, find_dropped_ipxact_mems, make_compiler
 from .syntax import is_valid_ident
 
 VALID_MAP_TARGETS = frozenset({"html", "summary", "rdl", "cheader", "uvm", "ipxact"})
@@ -65,6 +64,8 @@ class _PreparedSubmap:
     map_ctx: _MapContext | None = None
     import_chain: list[SourceLoc] = field(default_factory=list)
     declared_size: int = 0
+    preprocessed: str | None = None
+    all_top_names: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -91,36 +92,59 @@ def _safe_rdl_path(rdl_dir: Path, module_name: str) -> Path | None:
     return cand
 
 
-def _discover_rdl_addrmaps(
-    src_path: Path,
-    bag: DiagnosticBag,
-    loc: SourceLoc,
-    import_chain: list[SourceLoc],
-) -> list[str] | None:
-    """Discover top-level addrmap definitions using RDLCompiler (ignores strings/comments and follows includes)."""
+class _MapCompiler:
+    """Compile in traversal order and record exactly the units used for export."""
+
+    def __init__(self, bag: DiagnosticBag, source_map: SourceMap):
+        self.bag = bag
+        self.rdlc = make_compiler(bag, source_map)
+        self.units: list[_PreparedSubmap] = []
+        self.definitions: dict[Path, list[str]] = {}
+        self.ral_types: set[tuple[Path, str]] = set()
+
+    def compile(self, prep: _PreparedSubmap) -> list[str]:
+        if prep.cleaned_xml_path is not None:
+            if not import_ipxact_into_compiler(
+                self.rdlc,
+                prep.cleaned_xml_path,
+                expected_type_name=prep.top_name,
+                loc=SourceLoc(file=str(prep.source_path), row=1),
+                import_chain=prep.import_chain,
+                bag=self.bag,
+            ):
+                raise RDLCompileError("IP-XACT import failed")
+            self.units.append(prep)
+            return [prep.top_name]
+
+        assert prep.rdl_path is not None
+        path = prep.rdl_path.resolve()
+        if path in self.definitions:
+            return self.definitions[path]
+        if prep.source_type == "RAL":
+            key = (prep.source_path.resolve(), prep.top_name)
+            if key in self.ral_types:
+                return [prep.top_name]
+            self.ral_types.add(key)
+
+        before = set(self.rdlc.root.comp_defs)
+        info = self.rdlc.compile_file(str(path), incl_search_paths=[str(prep.source_path.parent)])
+        names = [
+            name for name, comp in self.rdlc.root.comp_defs.items() if name not in before and isinstance(comp, Addrmap)
+        ]
+        prep.preprocessed = info.preprocessed_text
+        prep.all_top_names = list(names)
+        self.definitions[path] = names
+        self.units.append(prep)
+        return names
+
+
+def _probe_rdl_addrmaps(src_path: Path) -> list[str] | None:
+    """Compile an external .rdl in an isolated compiler to list its top-level Addrmap names without mutating main compiler."""
     tmp_bag = DiagnosticBag()
-    tmp_sm = SourceMap()
-    tmp_rdlc = make_compiler(tmp_bag, tmp_sm)
+    tmp_rdlc = make_compiler(tmp_bag, SourceMap())
     try:
         tmp_rdlc.compile_file(str(src_path), incl_search_paths=[str(src_path.parent)])
-    except RDLCompileError:
-        if tmp_bag.items:
-            bag.extend_with_chain(tmp_bag, import_chain)
-        else:
-            bag.error(
-                "E502_IMPORT_FAILED",
-                loc,
-                f"RDL 文件 '{src_path.name}' 编译失败，无法解析顶层 addrmap。",
-                import_chain=import_chain,
-            )
-        return None
-    except Exception as exc:
-        bag.error(
-            "E502_IMPORT_FAILED",
-            loc,
-            f"RDL 文件 '{src_path.name}' 编译异常: {exc}",
-            import_chain=import_chain,
-        )
+    except Exception:
         return None
     return [name for name, comp in tmp_rdlc.root.comp_defs.items() if isinstance(comp, Addrmap)]
 
@@ -171,7 +195,7 @@ def _build_map_tree(
     import_chain: list[SourceLoc],
     active_stack: list[Path],
     prepared_cache: dict[tuple[str, str, str | None], _PreparedSubmap],
-    compile_order: list[_PreparedSubmap],
+    compiler: _MapCompiler,
     module_owners: dict[str, tuple[Path, SourceLoc]],
     env_missing_pyslang: list[bool],
 ) -> _MapContext | None:
@@ -268,7 +292,7 @@ def _build_map_tree(
                         import_chain=child_chain,
                         active_stack=active_stack,
                         prepared_cache=prepared_cache,
-                        compile_order=compile_order,
+                        compiler=compiler,
                         module_owners=module_owners,
                         env_missing_pyslang=env_missing_pyslang,
                     )
@@ -292,7 +316,9 @@ def _build_map_tree(
                             import_chain=child_chain,
                         )
                         prepared_cache[cache_key] = prep
-                        compile_order.append(prep)
+                        prepared_cache[(str(src_candidate), "XLSX", sub_ctx.map_ir.name)] = prep
+                        prepared_cache[(str(src_candidate), "XLSX", None)] = prep
+                        compiler.compile(prep)
                         ctx.entry_types[entry.inst_name] = prep.top_name
                         ctx.sub_contexts[entry.inst_name] = sub_ctx
                 elif ctype == "block":
@@ -335,7 +361,9 @@ def _build_map_tree(
                         declared_size=declared_block_size,
                     )
                     prepared_cache[cache_key] = prep
-                    compile_order.append(prep)
+                    prepared_cache[(str(src_candidate), "XLSX", block.name)] = prep
+                    prepared_cache[(str(src_candidate), "XLSX", None)] = prep
+                    compiler.compile(prep)
                     ctx.entry_types[entry.inst_name] = prep.top_name
                 else:
                     bag.error(
@@ -355,14 +383,32 @@ def _build_map_tree(
                         import_chain=child_chain,
                     )
                     continue
-                addrmaps = _discover_rdl_addrmaps(
-                    src_candidate,
-                    bag,
-                    entry.cell_locs.get("source_path", entry.loc),
-                    child_chain,
+                source_map.register_file(src_candidate, rdl_text, import_chain=child_chain)
+                # M-M4: Probe external RDL definitions before main compile so duplicate addrmaps report E003 (exit 1)
+                probed = _probe_rdl_addrmaps(src_candidate)
+                if probed is not None:
+                    dup_err = False
+                    for def_n in probed:
+                        if not _register_module_owner(
+                            def_n,
+                            src_candidate,
+                            SourceLoc(file=str(src_candidate), row=1),
+                            module_owners,
+                            bag,
+                            child_chain,
+                        ):
+                            dup_err = True
+                    if dup_err:
+                        continue
+                prep = _PreparedSubmap(
+                    key=cache_key,
+                    source_type="RDL",
+                    source_path=src_candidate,
+                    top_name="",
+                    rdl_path=src_candidate,
+                    import_chain=child_chain,
                 )
-                if addrmaps is None:
-                    continue
+                addrmaps = compiler.compile(prep)
                 if entry.top_name:
                     if entry.top_name not in addrmaps:
                         bag.error(
@@ -384,19 +430,18 @@ def _build_map_tree(
                         import_chain=child_chain,
                     )
                     continue
-                if not _register_module_owner(top_n, src_candidate, SourceLoc(file=str(src_candidate), row=1), module_owners, bag, child_chain):
-                    continue
-                source_map.register_file(src_candidate, rdl_text, import_chain=child_chain)
-                prep = _PreparedSubmap(
-                    key=cache_key,
-                    source_type="RDL",
-                    source_path=src_candidate,
-                    top_name=top_n,
-                    rdl_path=src_candidate,
-                    import_chain=child_chain,
-                )
+                for def_n in addrmaps:
+                    _register_module_owner(
+                        def_n,
+                        src_candidate,
+                        SourceLoc(file=str(src_candidate), row=1),
+                        module_owners,
+                        bag,
+                        child_chain,
+                    )
+                prep.top_name = top_n
                 prepared_cache[cache_key] = prep
-                compile_order.append(prep)
+                prepared_cache[(str(src_candidate), "RDL", top_n)] = prep
                 ctx.entry_types[entry.inst_name] = top_n
             elif st == "IPXACT":
                 res = prepare_ipxact_xml(
@@ -419,7 +464,7 @@ def _build_map_tree(
                     import_chain=child_chain,
                 )
                 prepared_cache[cache_key] = prep
-                compile_order.append(prep)
+                compiler.compile(prep)
                 ctx.entry_types[entry.inst_name] = uniq_name
             elif st == "RAL":
                 from .importers.ral_importer import import_ral_to_rdl
@@ -451,7 +496,8 @@ def _build_map_tree(
                     import_chain=child_chain,
                 )
                 prepared_cache[cache_key] = prep
-                compile_order.append(prep)
+                prepared_cache[(str(src_candidate), "RAL", ral_top_name)] = prep
+                compiler.compile(prep)
                 ctx.entry_types[entry.inst_name] = ral_top_name
     finally:
         active_stack.pop()
@@ -780,25 +826,32 @@ def _run_map_core(
 
     source_map = SourceMap()
     prepared_cache: dict[tuple[str, str, str | None], _PreparedSubmap] = {}
-    compile_order: list[_PreparedSubmap] = []
+    compiler = _MapCompiler(bag, source_map)
+    compile_order = compiler.units
     module_owners: dict[str, tuple[Path, SourceLoc]] = {}
     env_missing_pyslang: list[bool] = []
 
-    root_ctx = _build_map_tree(
-        Path(map_path),
-        cfg,
-        bag,
-        rdl_dir=rdl_dir,
-        cache_dir=cache_dir,
-        source_map=source_map,
-        defines=defines or [],
-        import_chain=[],
-        active_stack=[],
-        prepared_cache=prepared_cache,
-        compile_order=compile_order,
-        module_owners=module_owners,
-        env_missing_pyslang=env_missing_pyslang,
-    )
+    try:
+        root_ctx = _build_map_tree(
+            Path(map_path),
+            cfg,
+            bag,
+            rdl_dir=rdl_dir,
+            cache_dir=cache_dir,
+            source_map=source_map,
+            defines=defines or [],
+            import_chain=[],
+            active_stack=[],
+            prepared_cache=prepared_cache,
+            compiler=compiler,
+            module_owners=module_owners,
+            env_missing_pyslang=env_missing_pyslang,
+        )
+    except RDLCompileError:
+        return 2, bag, None, None, [], compile_order
+    except (OSError, UnicodeError) as exc:
+        bag.error("E502_IMPORT_FAILED", SourceLoc(file=str(map_path), row=1), f"读取依赖失败: {exc}")
+        return 2, bag, None, None, [], compile_order
     if env_missing_pyslang:
         return 3, bag, None, None, [], compile_order
 
@@ -810,39 +863,8 @@ def _run_map_core(
     if root_ctx is None or has_build_errors:
         return 1, bag, None, None, [], compile_order
 
-    # Compile bottom-up into PeakRDL (deduplicate physical rdl_path and RAL top_name)
-    rdlc = make_compiler(bag, source_map)
-    compiled_rdl_paths: set[Path] = set()
-    compiled_ral_types: set[tuple[Path, str]] = set()
-    leaf_declared_sizes: dict[str, int] = {}
-    for prep in compile_order:
-        if prep.declared_size > 0:
-            leaf_declared_sizes[prep.top_name] = max(leaf_declared_sizes.get(prep.top_name, 0), prep.declared_size)
-        if prep.source_type == "IPXACT" and prep.cleaned_xml_path is not None:
-            ok = import_ipxact_into_compiler(
-                rdlc,
-                prep.cleaned_xml_path,
-                expected_type_name=prep.top_name,
-                loc=SourceLoc(file=str(prep.source_path), row=1),
-                import_chain=prep.import_chain,
-                bag=bag,
-            )
-            if not ok:
-                return 2, bag, None, None, [], compile_order
-        elif prep.rdl_path is not None:
-            rp = prep.rdl_path.resolve()
-            if prep.source_type == "RAL":
-                ral_id = (prep.source_path.resolve(), prep.top_name)
-                if ral_id in compiled_ral_types:
-                    continue
-                compiled_ral_types.add(ral_id)
-            if rp in compiled_rdl_paths:
-                continue
-            compiled_rdl_paths.add(rp)
-            try:
-                rdlc.compile_file(str(prep.rdl_path), incl_search_paths=[str(prep.source_path.parent)])
-            except RDLCompileError:
-                return 2, bag, None, None, [], compile_order
+    rdlc = compiler.rdlc
+    leaf_declared_sizes = {prep.top_name: prep.declared_size for prep in compile_order if prep.declared_size}
 
     if root_ctx.rdl_path is None:
         return 1, bag, None, None, [], compile_order
@@ -877,18 +899,14 @@ def _run_map_core(
 
 
 def _check_ipxact_mixed_mem_reg(node: AddrmapNode, bag: DiagnosticBag, loc: SourceLoc) -> None:
-    mems = [c.inst_name for c in node.children() if isinstance(c, RdlMemNode)]
-    regs = [c.inst_name for c in node.children() if isinstance(c, RdlRegNode)]
-    if mems and regs:
+    dropped = find_dropped_ipxact_mems(node)
+    if dropped:
         bag.warn(
             "W_IPXACT_MEM_DROPPED",
             loc,
-            f"PeakRDL IP-XACT 导出限制: addrmap '{node.get_path()}' 同时包含 reg 与 mem，存储器节点 ({', '.join(mems)}) 将不会出现在 IP-XACT XML 中。",
-            hint="如需在 IP-XACT 中保留独立存储器，请将其拆分为独立 addrmap。",
+            f"PeakRDL IP-XACT 导出限制: addrmap '{node.get_path()}' 中存储器节点 ({', '.join(dropped)}) 将不会出现在 IP-XACT XML 中。",
+            hint="如需在 IP-XACT 中保留独立存储器，请将其拆分为独立顶层 addrmap。",
         )
-    for ch in node.children():
-        if isinstance(ch, AddrmapNode):
-            _check_ipxact_mixed_mem_reg(ch, bag, loc)
 
 
 def run_map_lint(
@@ -915,6 +933,7 @@ def run_map_doc(
     out_dir: str | Path,
     *,
     targets: list[str],
+    strict: bool = False,
     defines: list[str] | None = None,
     access_map_path: str | Path | None = None,
     cache_dir: str | Path | None = None,
@@ -955,12 +974,19 @@ def run_map_doc(
 
     with tempfile.TemporaryDirectory(prefix="csr_gen_map_stage_") as td:
         stage = Path(td)
+        # M-H2: Stage cache operations inside temp dir so out_dir is untouched on any error or --strict abort
+        stage_cache = stage / ".cache"
+        if eff_cache.is_dir():
+            try:
+                shutil.copytree(eff_cache, stage_cache, dirs_exist_ok=True)
+            except OSError:
+                pass
         code, bag, root_ctx, root, summary_rows, compile_order = _run_map_core(
             map_path,
             stage,
             defines=defines,
             access_map_path=access_map_path,
-            cache_dir=eff_cache,
+            cache_dir=stage_cache,
         )
         if code != 0 or root_ctx is None or root is None:
             return code, bag
@@ -1008,15 +1034,15 @@ def run_map_doc(
                         "top_name": prep.top_name,
                         "source": str(prep.source_path),
                     }
-                    if prep.rdl_path is not None and prep.rdl_path.exists():
-                        if not prep.rdl_path.resolve().is_relative_to(stage_rdl.resolve()):
-                            dst_name = f"{prep.top_name}.rdl"
-                            dst_p = stage_rdl / dst_name
-                            if not dst_p.exists():
-                                shutil.copy2(prep.rdl_path, dst_p)
-                            entry_info["rdl_file"] = dst_name
-                        else:
-                            entry_info["rdl_file"] = prep.rdl_path.name
+                    if len(prep.all_top_names) > 1:
+                        entry_info["top_names"] = list(prep.all_top_names)
+                    if prep.preprocessed is not None:
+                        # Embed includes after preprocessing, independent of source paths.
+                        dst = _safe_rdl_path(stage_rdl, prep.top_name)
+                        if dst is None:
+                            raise ValueError(f"无效的 RDL 输出名称 {prep.top_name!r}")
+                        dst.write_text(prep.preprocessed, encoding="utf-8")
+                        entry_info["rdl_file"] = dst.name
                     elif prep.cleaned_xml_path is not None and prep.cleaned_xml_path.exists():
                         dst_name = prep.cleaned_xml_path.name
                         shutil.copy2(prep.cleaned_xml_path, stage_rdl / dst_name)
@@ -1040,17 +1066,19 @@ def run_map_doc(
             bag.error("E_PEAKRDL", root_ctx.map_ir.loc, f"Map 导出异常: {exc}")
             return 2, bag
 
-        # Commit staged outputs to out_dir only after all targets succeed (M17)
+        if strict and bag.has_warnings():
+            return 1, bag
         try:
-            out.mkdir(parents=True, exist_ok=True)
-            for subdir in ("rdl", "html", "cheader", "uvm", "ipxact"):
-                if subdir in target_set and (stage / subdir).exists():
-                    shutil.copytree(stage / subdir, out / subdir, dirs_exist_ok=True)
-            if "summary" in target_set:
-                for fname in (f"{root_ctx.map_ir.name}_addr_map.md", f"{root_ctx.map_ir.name}_addr_map.csv"):
-                    src_f = stage / fname
-                    if src_f.exists():
-                        shutil.copy2(src_f, out / fname)
+            stale_root: list[str] = []
+            if "summary" in target_set and out.is_dir():
+                keep_sum = {f"{root_ctx.map_ir.name}_addr_map.md", f"{root_ctx.map_ir.name}_addr_map.csv"}
+                for pat in ("*_addr_map.md", "*_addr_map.csv"):
+                    for p in out.glob(pat):
+                        if p.is_file() and p.name not in keep_sum:
+                            stale_root.append(p.name)
+            publish_outputs(stage, out, target_set, remove=tuple(stale_root))
+            if stage_cache.is_dir():
+                shutil.copytree(stage_cache, eff_cache, dirs_exist_ok=True)
         except OSError as exc:
             bag.error("E001_BAD_HEADER", SourceLoc(file=str(out), row=1), f"写入输出目录失败: {exc}")
             return 3, bag

@@ -5,6 +5,9 @@ import itertools
 import re
 from typing import Any
 
+from systemrdl import RDLCompileError, RDLCompiler
+from systemrdl.messages import MessageExceptionRaiser
+
 from .config import AccessMapConfig
 from .diagnostics import DiagnosticBag, SourceLoc
 from .models import (
@@ -41,7 +44,6 @@ REG_PROP_WHITELIST = frozenset(
         "accesswidth",
         "shared",
         "errextbus",
-        "alignment",
         "buffer_writes",
         "buffer_reads",
         "wbuffer_trigger",
@@ -49,8 +51,22 @@ REG_PROP_WHITELIST = frozenset(
     }
 )
 
-_RAW_ONLY_INTR_PROPS = frozenset({"precedence", "sticky", "nonsticky"})
+_RAW_ONLY_INTR_PROPS = frozenset({"precedence", "sticky"})
 _STORAGE_ONLY_PROPS = frozenset({"resetsignal", "paritycheck", "hwclr", "hwset", "we", "wel", "singlepulse"})
+
+
+def _parse_reset_prop(raw: str) -> tuple[int | None, int | None]:
+    try:
+        return parse_reset(raw)
+    except ValueError:
+        # Evaluate constant expressions with SystemRDL's width and operator semantics.
+        try:
+            value = RDLCompiler(message_printer=MessageExceptionRaiser()).eval(raw)
+        except (RDLCompileError, ValueError, ArithmeticError) as exc:
+            raise ValueError(f"无法解析 reset 常量表达式 '{raw}'。{exc}") from exc
+        if type(value) is not int or value < 0:
+            raise ValueError(f"reset 常量表达式 '{raw}' 必须为非负整数。") from None
+        return value, None
 
 
 def _next_pow2(n: int) -> int:
@@ -266,29 +282,35 @@ def _expand_intr(
     if err:
         return [], []
 
-    # Extract explicit group-level regwidth / accesswidth from ig.rdl_props if present
-    explicit_rw: int | None = None
-    explicit_aw: int | None = None
-    for rw_key in ("reg:regwidth", "regwidth"):
-        if rw_key in ig.rdl_props:
-            val = ig.rdl_props[rw_key]
-            if isinstance(val, bool):
-                bag.error("E012_BAD_SYNTAX", ig.cell_locs.get("props", ig.loc), f"INTR '{ig.name}' 的 regwidth 必须是整数。", raw_value=str(val))
-            else:
-                try:
-                    explicit_rw = int(str(val), 0)
-                except ValueError:
-                    bag.error("E012_BAD_SYNTAX", ig.cell_locs.get("props", ig.loc), f"INTR '{ig.name}' 的 regwidth '{val}' 不是合法整数。", raw_value=str(val))
-    for aw_key in ("reg:accesswidth", "accesswidth"):
-        if aw_key in ig.rdl_props:
-            val = ig.rdl_props[aw_key]
-            if isinstance(val, bool):
-                bag.error("E012_BAD_SYNTAX", ig.cell_locs.get("props", ig.loc), f"INTR '{ig.name}' 的 accesswidth 必须是整数。", raw_value=str(val))
-            else:
-                try:
-                    explicit_aw = int(str(val), 0)
-                except ValueError:
-                    bag.error("E012_BAD_SYNTAX", ig.cell_locs.get("props", ig.loc), f"INTR '{ig.name}' 的 accesswidth '{val}' 不是合法整数。", raw_value=str(val))
+    # Resolve prefixed and unprefixed operations in sheet order before stride calculation.
+    group = RegNode(loc=ig.loc, name=ig.name)
+    _route_props(
+        ig.rdl_props,
+        ig.unset_props,
+        group,
+        None,
+        raw_ops=ig.raw_prop_ops,
+        bag=bag,
+        loc=ig.cell_locs.get("props", ig.loc),
+    )
+
+    def width_prop(key: str) -> int | None:
+        value = group.rdl_props.get(key)
+        if value is None:
+            return None
+        try:
+            return int(str(value), 0)
+        except ValueError:
+            bag.error(
+                "E012_BAD_SYNTAX",
+                ig.cell_locs.get("props", ig.loc),
+                f"INTR '{ig.name}' 的 {key} 必须是整数。",
+                raw_value=str(value),
+            )
+            return None
+
+    explicit_rw = width_prop("regwidth")
+    explicit_aw = width_prop("accesswidth")
 
     max_msb = max((ev.msb for ev in ig.events), default=0)
     inferred_wide = False
@@ -349,20 +371,10 @@ def _expand_intr(
             rel_offset=rel,
             regwidth=explicit_rw if explicit_rw is not None else (eff_reg_bits if eff_reg_bits > default_regwidth else None),
             accesswidth=explicit_aw if explicit_aw is not None else (default_regwidth if eff_reg_bits > default_regwidth else None),
-            raw_props=dict(ig.rdl_props),
-            raw_unset=set(ig.unset_props),
+            rdl_props=dict(group.rdl_props),
+            unset_props=set(group.unset_props),
             desc=f"{ig.desc} ({comp})" if ig.desc else f"{ig.name} {comp} register",
         )
-        if reg.raw_props or reg.raw_unset or ig.raw_prop_ops:
-            _route_props(
-                reg.raw_props,
-                reg.raw_unset,
-                reg,
-                None,
-                raw_ops=ig.raw_prop_ops or None,
-                bag=bag,
-                loc=ig.cell_locs.get("props", ig.loc),
-            )
         # Pop reg-level resetsignal (if written on fieldless INTR first row) to push down to storage fields
         group_rst_sig = reg.rdl_props.pop("resetsignal", None)
 
@@ -425,16 +437,26 @@ def _expand_intr(
 
             # Filter event-level raw_props by component
             is_non_storage = (comp == "stat") or (comp == "raw" and not is_sticky)
-            filtered_props: dict[str, str | bool] = {}
+            event_ops = []
             if isinstance(group_rst_sig, str) and group_rst_sig and not is_non_storage:
-                filtered_props["resetsignal"] = group_rst_sig
-            for pk, pv in ev.raw_props.items():
+                event_ops.append(("set", "resetsignal", group_rst_sig))
+            for op, pk, pv in ev.raw_prop_ops:
                 bare = _strip_prefix(pk, ("field:", "reg:"))
+                if bare == "nonsticky":
+                    if comp == "raw":
+                        bag.error(
+                            "E104_INTR_INVALID",
+                            ev.cell_locs.get("props", ev.loc),
+                            f"INTR '{ig.name}' 事件 '{ev.name}' 不能在 RDL_Props 中直接写 'nonsticky'。",
+                            raw_value=pk,
+                            hint="请将 F (Access) 列的边沿类型设为 NONSTICKY。",
+                        )
+                    continue
                 if bare in _RAW_ONLY_INTR_PROPS and comp != "raw":
                     continue
-                if bare in _STORAGE_ONLY_PROPS and is_non_storage:
+                if op == "set" and bare in _STORAGE_ONLY_PROPS and is_non_storage:
                     continue
-                filtered_props[pk] = pv
+                event_ops.append((op, pk, pv))
 
             fn = FieldNode(
                 loc=ev.loc,
@@ -450,15 +472,41 @@ def _expand_intr(
                 desc=ev.desc,
                 origin="intr",
             )
-            if filtered_props or ev.raw_unset:
+            if event_ops:
                 _route_props(
-                    filtered_props,
-                    ev.raw_unset,
-                    reg,
-                    fn,
+                    {}, set(), reg, fn, raw_ops=event_ops,
                     bag=bag,
                     loc=ev.cell_locs.get("props", ev.loc),
                 )
+            # Sync !reset / reset=... on INTR event fields (B4)
+            if "reset" in fn.unset_props:
+                fn.reset_val = None
+                fn.reset_raw = None
+                fn.reset_lit_width = None
+                fn.rdl_props.pop("reset", None)
+            elif "reset" in fn.rdl_props:
+                rst_prop = fn.rdl_props.pop("reset")
+                if isinstance(rst_prop, bool):
+                    bag.error(
+                        "E012_BAD_SYNTAX",
+                        fn.cell_locs.get("props", fn.loc),
+                        f"事件 '{fn.name}' 的 reset 属性必须是整数或 Verilog 字面量。",
+                        raw_value=str(rst_prop),
+                    )
+                else:
+                    try:
+                        rv, rw = _parse_reset_prop(str(rst_prop))
+                        fn.reset_val = rv
+                        fn.reset_lit_width = rw
+                        fn.reset_raw = str(rst_prop)
+                        fn.cell_locs["reset"] = fn.cell_locs.get("props", fn.loc)
+                    except ValueError as exc:
+                        bag.error(
+                            "E012_BAD_SYNTAX",
+                            fn.cell_locs.get("props", fn.loc),
+                            str(exc),
+                            raw_value=str(rst_prop),
+                        )
             reg.fields.append(fn)
 
         if comp == "stat":
@@ -535,7 +583,6 @@ def _expand_scope(
     *,
     is_root: bool = True,
     parent_symbols: set[str] | None = None,
-    parity_default: bool = False,
     scope_path: list[tuple[str, list[int]]] | None = None,
 ) -> tuple[list[ScopeItem], list[tuple[str, str, str, SourceLoc]]]:
     """Expand a scope and return (expanded_items, lifted_binds[(target_base, rel_lhs, rhs, loc)])."""
@@ -568,7 +615,6 @@ def _expand_scope(
                 stat_hints,
                 is_root=False,
                 parent_symbols=all_parent_syms | local_syms,
-                parity_default=parity_default,
                 scope_path=[*(scope_path or []), (item.name, list(item.array_dims))],
             )
             item.children = sub_items
@@ -720,38 +766,11 @@ def _expand_scope(
                 if item.shadow.read_buf and "buffer_reads" not in item.unset_props:
                     item.rdl_props.setdefault("buffer_reads", True)
 
-            # Expand inline enums & merge field properties
+            # Merge field properties BEFORE expanding inline enums so !encode / encode= overrides don't emit dead enums (B9)
             new_enums: list[EnumNode] = []
             for fn in item.fields:
                 if fn.is_reserved:
                     continue
-                if fn.enum_ref and ":" in fn.enum_ref:
-                    enum_name = f"{item.name}_{fn.name}_e"
-                    try:
-                        parsed_items = parse_inline_enum(fn.enum_ref)
-                        en = EnumNode(
-                            loc=fn.cell_locs.get("enum", fn.loc),
-                            name=enum_name,
-                            items=[
-                                EnumItem(
-                                    loc=fn.cell_locs.get("enum", fn.loc),
-                                    name=ename,
-                                    value=eval_,
-                                    desc=edesc,
-                                )
-                                for eval_, ename, edesc in parsed_items
-                            ],
-                        )
-                        new_enums.append(en)
-                        fn.enum_ref = enum_name
-                    except ValueError as exc:
-                        bag.error(
-                            "E012_BAD_SYNTAX",
-                            fn.cell_locs.get("enum", fn.loc),
-                            str(exc),
-                            raw_value=fn.enum_ref,
-                        )
-                        fn.enum_ref = None
 
                 # Apply access_map props (lowest priority)
                 acc_spec = cfg.field_access.get(fn.access.upper())
@@ -790,7 +809,7 @@ def _expand_scope(
                         )
                     else:
                         try:
-                            rv, rw = parse_reset(str(rst_prop))
+                            rv, rw = _parse_reset_prop(str(rst_prop))
                             fn.reset_val = rv
                             fn.reset_lit_width = rw
                             fn.reset_raw = str(rst_prop)
@@ -811,10 +830,34 @@ def _expand_scope(
                     fn.enum_ref = str(enc_prop).strip()
                     fn.cell_locs["enum"] = fn.cell_locs.get("props", fn.loc)
 
-                if "paritycheck" in fn.unset_props:
-                    if parity_default:
-                        fn.rdl_props["paritycheck"] = False
-                        fn.unset_props.discard("paritycheck")
+                # Expand inline enum only if it survived RDL_Props overrides
+                if fn.enum_ref and ":" in fn.enum_ref:
+                    enum_name = f"{item.name}_{fn.name}_e"
+                    try:
+                        parsed_items = parse_inline_enum(fn.enum_ref)
+                        en = EnumNode(
+                            loc=fn.cell_locs.get("enum", fn.loc),
+                            name=enum_name,
+                            items=[
+                                EnumItem(
+                                    loc=fn.cell_locs.get("enum", fn.loc),
+                                    name=ename,
+                                    value=eval_,
+                                    desc=edesc,
+                                )
+                                for eval_, ename, edesc in parsed_items
+                            ],
+                        )
+                        new_enums.append(en)
+                        fn.enum_ref = enum_name
+                    except ValueError as exc:
+                        bag.error(
+                            "E012_BAD_SYNTAX",
+                            fn.cell_locs.get("enum", fn.loc),
+                            str(exc),
+                            raw_value=fn.enum_ref,
+                        )
+                        fn.enum_ref = None
 
             # Apply reg-level unset
             for k in list(item.unset_props):
@@ -930,7 +973,6 @@ def expand_block(block: BlockIR, cfg: AccessMapConfig, bag: DiagnosticBag) -> Bl
         block.stat_assign_hints,
         is_root=True,
         parent_symbols=root_syms,
-        parity_default=block.parity,
         scope_path=[],
     )
     for _, lhs, rhs, loc in leftover:

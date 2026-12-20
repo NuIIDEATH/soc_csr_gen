@@ -87,13 +87,18 @@ def prepare_ipxact_xml(
 
     # Register detected namespace prefixes cleanly (including xsi)
     ET.register_namespace("xsi", _XSI_NS)
-    ns_uri = ""
-    if root.tag.startswith("{") and "}" in root.tag:
-        ns_uri = root.tag[1:].split("}", 1)[0]
-    if "spirit" in ns_uri:
-        ET.register_namespace("spirit", ns_uri)
-    elif "ipxact" in ns_uri or ns_uri:
-        ET.register_namespace("ipxact", ns_uri)
+
+    def _register_elem_ns(el: ET.Element) -> str:
+        ns_p = _ns_prefix(el.tag)
+        if ns_p:
+            uri = ns_p[1:-1]
+            if "spirit" in uri:
+                ET.register_namespace("spirit", uri)
+            elif "ipxact" in uri or uri:
+                ET.register_namespace("ipxact", uri)
+        return ns_p
+
+    _register_elem_ns(root)
 
     # Locate memoryMaps (with single addressBlock fallback per M20)
     mem_maps = [el for el in root.iter() if _local_tag(el.tag) == "memoryMap"]
@@ -133,7 +138,9 @@ def prepare_ipxact_xml(
             return None
         else:
             target_ab = ab_cands[0][0]
-        ns = _ns_prefix(root.tag)
+        # Rebase isolated addressBlock to 0 and derive namespace from target_ab first (M-H3, M-M7)
+        _set_child_text(target_ab, "baseAddress", "0")
+        ns = _register_elem_ns(target_ab) or _ns_prefix(root.tag)
         comp = ET.Element(f"{ns}component")
         for tag_n, text_v in (("vendor", "csr_gen"), ("library", "import"), ("name", "wrapped"), ("version", "1.0")):
             el = ET.SubElement(comp, f"{ns}{tag_n}")
@@ -166,7 +173,7 @@ def prepare_ipxact_xml(
         if len(exact_mms) == 1:
             target_mm = exact_mms[0]
         elif len(candidates) == 1:
-            # Fallback: match addressBlock name inside the sole memoryMap (M20)
+            # Fallback: match addressBlock name inside the sole memoryMap and rebase to 0 (M20, M-H3)
             sole_mm = candidates[0][0]
             abs_in_mm = [ch for ch in sole_mm if _local_tag(ch.tag) == "addressBlock"]
             matched_abs = [ab for ab in abs_in_mm if (_find_child_text(ab, "name") or "") == top_name]
@@ -174,6 +181,7 @@ def prepare_ipxact_xml(
                 for ab in abs_in_mm:
                     if ab is not matched_abs[0]:
                         sole_mm.remove(ab)
+                _set_child_text(matched_abs[0], "baseAddress", "0")
                 target_mm = sole_mm
         if target_mm is None:
             names_str = ", ".join(nm for _, nm in candidates)
@@ -198,6 +206,17 @@ def prepare_ipxact_xml(
             )
             return None
         target_mm, _ = candidates[0]
+
+    # Wrap standalone <memoryMap> (or non-<component> root) in <component><memoryMaps> (M-M7)
+    if _local_tag(root.tag) != "component":
+        ns = _register_elem_ns(target_mm) or _ns_prefix(root.tag)
+        comp = ET.Element(f"{ns}component")
+        for tag_n, text_v in (("vendor", "csr_gen"), ("library", "import"), ("name", "wrapped"), ("version", "1.0")):
+            el = ET.SubElement(comp, f"{ns}{tag_n}")
+            el.text = text_v
+        mms = ET.SubElement(comp, f"{ns}memoryMaps")
+        mms.append(target_mm)
+        root = comp
 
     # Build unique collision-free valid RDL identifier
     digest = hashlib.sha256(raw_bytes + str(src).encode("utf-8") + (top_name or "").encode("utf-8")).hexdigest()[:6]

@@ -8,6 +8,7 @@ from zipfile import BadZipFile
 import openpyxl
 from openpyxl.utils import get_column_letter
 from openpyxl.utils.exceptions import InvalidFileException
+from openpyxl.worksheet.formula import ArrayFormula
 
 from .diagnostics import DiagnosticBag, SourceLoc
 
@@ -158,12 +159,17 @@ def load_sheet(xlsx_path: str | Path, bag: DiagnosticBag) -> SheetData | None:
                 )
                 return ""
 
-            if v_val is None and isinstance(v_frm, str) and v_frm.startswith("="):
+            is_uncached_formula = (
+                (isinstance(v_frm, str) and v_frm.startswith("="))
+                or (isinstance(v_frm, ArrayFormula) and bool(v_frm.text))
+            )
+            if v_val is None and is_uncached_formula:
+                raw_f = v_frm.text if isinstance(v_frm, ArrayFormula) else v_frm
                 bag.error(
                     "E005_UNCACHED_FORMULA",
                     SourceLoc(file=file_str, sheet=sheet_name, row=r, col=col_l),
                     "单元格包含未缓存求值的 Excel 公式，无法读取结果。",
-                    raw_value=v_frm,
+                    raw_value=str(raw_f),
                     hint="请在 Excel / LibreOffice / WPS 中重新打开并保存文件以刷新公式缓存。",
                 )
                 return ""

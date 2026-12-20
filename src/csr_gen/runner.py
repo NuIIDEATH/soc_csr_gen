@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import shutil
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -27,6 +26,7 @@ from .emitter import emit_block_rdl
 from .expander import expand_block
 from .loader import SheetData, load_sheet
 from .models import BlockIR
+from .publish import publish_outputs
 from .validator import validate_block
 
 VALID_BLOCK_TARGETS = frozenset({"rdl", "rtl", "html", "cheader", "uvm", "ipxact"})
@@ -56,12 +56,38 @@ def make_compiler(bag: DiagnosticBag, source_map: SourceMap) -> RDLCompiler:
     return rdlc
 
 
+def find_dropped_ipxact_mems(top: Any) -> list[str]:
+    """Match peakrdl-ipxact's exact explode rule to find all MemNodes that will be dropped."""
+    from systemrdl.node import AddrmapNode as RdlAddrmapNode
+    from systemrdl.node import MemNode as RdlMemNode
+    from systemrdl.node import RegfileNode as RdlRegfileNode
+
+    children = list(top.children())
+    explode = bool(children) and all(
+        isinstance(c, (RdlAddrmapNode, RdlMemNode)) and not c.is_array for c in children
+    )
+    dropped: list[str] = []
+
+    def walk(node: Any, allow_top_mem: bool) -> None:
+        for ch in node.children():
+            if isinstance(ch, RdlMemNode):
+                if not allow_top_mem:
+                    dropped.append(ch.get_path())
+            elif isinstance(ch, (RdlAddrmapNode, RdlRegfileNode)):
+                walk(ch, False)
+
+    walk(top, explode)
+    return dropped
+
+
 def build_block_ir_from_sheet(
     sheet: SheetData,
     cfg: AccessMapConfig,
     bag: DiagnosticBag,
+    *,
+    cpuif_override: str | None = None,
 ) -> BlockIR | None:
-    block = parse_block_sheet(sheet, cfg, bag)
+    block = parse_block_sheet(sheet, cfg, bag, cpuif_override=cpuif_override)
     if block is None:
         return None
     expand_block(block, cfg, bag)
@@ -73,11 +99,13 @@ def build_block_ir(
     xlsx_path: str | Path,
     cfg: AccessMapConfig,
     bag: DiagnosticBag,
+    *,
+    cpuif_override: str | None = None,
 ) -> BlockIR | None:
     sheet = load_sheet(xlsx_path, bag)
     if sheet is None:
         return None
-    return build_block_ir_from_sheet(sheet, cfg, bag)
+    return build_block_ir_from_sheet(sheet, cfg, bag, cpuif_override=cpuif_override)
 
 
 def run_block_gen(
@@ -85,6 +113,7 @@ def run_block_gen(
     out_dir: str | Path,
     *,
     targets: list[str],
+    strict: bool = False,
     cpuif_override: str | None = None,
     err_if_bad_addr_override: bool | None = None,
     err_if_bad_rw_override: bool | None = None,
@@ -128,7 +157,7 @@ def run_block_gen(
         bag.error("E001_BAD_HEADER", SourceLoc(file=str(access_map_path), row=1), f"加载 access_map 失败: {exc}")
         return 3, bag, []
 
-    block = build_block_ir(xlsx_path, cfg, bag)
+    block = build_block_ir(xlsx_path, cfg, bag, cpuif_override=cpuif_override)
     if block is None or bag.has_errors():
         return 1, bag, []
 
@@ -167,13 +196,17 @@ def run_block_gen(
         rdlc = make_compiler(bag, source_map)
         src_dir = str(Path(xlsx_path).resolve().parent)
         try:
-            rdlc.compile_file(str(rdl_path), incl_search_paths=[src_dir])
+            comp_info = rdlc.compile_file(str(rdl_path), incl_search_paths=[src_dir])
             root = rdlc.elaborate(top_def_name=block.name)
         except RDLCompileError:
             return 2, bag, block.stat_assign_hints
         except Exception as exc:
             bag.error("E_PEAKRDL", block.loc, f"PeakRDL 编译/Elaborate 异常: {exc}")
             return 2, bag, block.stat_assign_hints
+
+        # M-M8: Make published block RDL self-contained when INCLUDE directives were used
+        if "rdl" in target_set and block.includes and getattr(comp_info, "preprocessed_text", None):
+            rdl_path.write_text(comp_info.preprocessed_text, encoding="utf-8")
 
         try:
             if "rtl" in target_set:
@@ -203,17 +236,12 @@ def run_block_gen(
                 uvm_dir.mkdir(parents=True, exist_ok=True)
                 UVMExporter().export(root, str(uvm_dir / f"{block.name}_ral.sv"), reuse_class_definitions=True)
             if "ipxact" in target_set:
-                from systemrdl.node import MemNode as RdlMemNode
-                from systemrdl.node import RegNode as RdlRegNode
-
-                top_node = root.top
-                top_mems = [c.inst_name for c in top_node.children() if isinstance(c, RdlMemNode)]
-                top_regs = [c.inst_name for c in top_node.children() if isinstance(c, RdlRegNode)]
-                if top_mems and top_regs:
+                dropped_mems = find_dropped_ipxact_mems(root.top)
+                if dropped_mems:
                     bag.warn(
                         "W_IPXACT_MEM_DROPPED",
                         block.loc,
-                        f"PeakRDL IP-XACT 导出限制: addrmap '{block.name}' 同时包含 reg 与 mem，存储器节点 ({', '.join(top_mems)}) 将不会出现在 IP-XACT XML 中。",
+                        f"PeakRDL IP-XACT 导出限制: addrmap '{block.name}' 中存储器节点 ({', '.join(dropped_mems)}) 将不会出现在 IP-XACT XML 中。",
                         hint="如需在 IP-XACT 中保留独立存储器，请将其拆分为独立 addrmap 或在 Map 层单独挂载。",
                     )
                 ix_dir = stage / "ipxact"
@@ -225,37 +253,20 @@ def run_block_gen(
             bag.error("E_PEAKRDL", block.loc, f"PeakRDL 后端导出异常: {exc}")
             return 2, bag, block.stat_assign_hints
 
-        # Commit staged outputs to out_dir
+        if strict and bag.has_warnings():
+            return 1, bag, block.stat_assign_hints
         try:
-            out.mkdir(parents=True, exist_ok=True)
-            for sub in ("rdl", "rtl", "html", "cheader", "uvm", "ipxact"):
-                if sub not in target_set:
-                    continue
-                src_sub = stage / sub
-                if not src_sub.exists():
-                    continue
-                dst_sub = out / sub
-                if sub == "html":
-                    if dst_sub.exists():
-                        shutil.rmtree(dst_sub)
-                    shutil.copytree(src_sub, dst_sub)
-                else:
-                    dst_sub.mkdir(parents=True, exist_ok=True)
-                    for item in src_sub.iterdir():
-                        dst_item = dst_sub / item.name
-                        if item.is_dir():
-                            if dst_item.exists():
-                                shutil.rmtree(dst_item)
-                            shutil.copytree(item, dst_item)
-                        else:
-                            shutil.copy2(item, dst_item)
-
-            hints_path = out / f"{block.name}_integration_hints.txt"
+            hints_name = f"{block.name}_integration_hints.txt"
             if block.stat_assign_hints:
-                hints_path.write_text("\n".join(block.stat_assign_hints) + "\n", encoding="utf-8")
-            elif hints_path.exists():
-                # Clean stale hints from a previous generation (M17)
-                hints_path.unlink()
+                (stage / hints_name).write_text("\n".join(block.stat_assign_hints) + "\n", encoding="utf-8")
+            stale_root: list[str] = []
+            if out.is_dir():
+                for p in out.glob("*_integration_hints.txt"):
+                    if p.is_file() and (not block.stat_assign_hints or p.name != hints_name):
+                        stale_root.append(p.name)
+            elif not block.stat_assign_hints:
+                stale_root.append(hints_name)
+            publish_outputs(stage, out, target_set, remove=tuple(stale_root))
         except OSError as exc:
             bag.error("E001_BAD_HEADER", SourceLoc(file=str(out), row=1), f"写入输出目录失败: {exc}")
             return 3, bag, block.stat_assign_hints

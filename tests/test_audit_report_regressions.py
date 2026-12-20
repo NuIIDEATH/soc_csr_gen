@@ -680,3 +680,263 @@ def test_m13_m17_m19_m20_m21_m22_m23_and_lows(tmp_path: Path):
     sm.register_file(tmp_path / "t.rdl", marker + "\nreg {};\n")
     found_loc, _ = sm.resolve(tmp_path / "t.rdl", 2)
     assert found_loc is not None and found_loc.file == "a%7C|b.xlsx"
+
+
+_CTRL = ["REG", "", "CTRL", "data", "[3:0]", "RW", "0"]
+_A_RDL = "addrmap A_t { reg { field {} data[0:0]; } ctrl; };\n"
+_B_RDL = "addrmap B_t { A_t nested @ 0; };\n"
+
+
+def test_html_preserves_unrelated_files(tmp_path):
+    block = _write_block_rows(tmp_path / "demo.xlsx", "demo", [_CTRL])
+    keep = tmp_path / "out/html/manual/keep.txt"
+    keep.parent.mkdir(parents=True)
+    keep.write_text("notes")
+    code, bag, _ = run_block_gen(block, tmp_path / "out", targets=["html"])
+    assert code == 0, bag.format_text()
+    assert keep.read_text() == "notes"
+
+
+@pytest.mark.parametrize("is_map", [False, True])
+def test_publish_conflict_keeps_previous_rdl(tmp_path, is_map):
+    out = tmp_path / "out"
+    (out / "rdl").mkdir(parents=True)
+    old = out / "rdl/demo.rdl"
+    old.write_text("old")
+    (out / "uvm").write_text("keep")
+    targets = ["rdl", "uvm"]
+    if is_map:
+        sheet = _write_map_rows(tmp_path / "demo.xlsx", "demo", [["MEM", "ram", "0", "4K"]])
+        code, _ = run_map_doc(sheet, out, targets=targets)
+    else:
+        sheet = _write_block_rows(tmp_path / "demo.xlsx", "demo", [_CTRL])
+        code, _, _ = run_block_gen(sheet, out, targets=targets)
+    assert code == 3
+    assert old.read_text() == "old"
+    assert (out / "uvm").read_text() == "keep"
+
+
+@pytest.mark.parametrize("mode", ["dependency", "two_tops", "include"])
+def test_map_manifest_rebuilds_without_original_sources(tmp_path, mode):
+    from csr_gen.runner import make_compiler
+
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "a.rdl").write_text(_A_RDL)
+    (src / "b.rdl").write_text(_B_RDL)
+    rows = [
+        ["SUBMAP", "u_a", "0", "4K", "RDL", "a.rdl", "A_t"],
+        ["SUBMAP", "u_b", "0x1000", "4K", "RDL", "b.rdl", "B_t"],
+    ]
+    if mode == "two_tops":
+        (src / "a.rdl").write_text(_A_RDL + _B_RDL)
+        rows[1][5] = "a.rdl"
+    elif mode == "include":
+        (src / "both.rdl").write_text('`include "a.rdl"\n`include "b.rdl"\n')
+        rows = [["SUBMAP", "u_b", "0", "4K", "RDL", "both.rdl", "B_t"]]
+    sheet = _write_map_rows(src / "soc.xlsx", "soc", rows)
+    code, bag = run_map_doc(sheet, tmp_path / "out", targets=["rdl"])
+    assert code == 0, bag.format_text()
+    src.rename(tmp_path / "unavailable")
+    rdl = tmp_path / "out/rdl"
+    manifest = json.loads((rdl / "manifest.json").read_text())
+    compiler = make_compiler(DiagnosticBag(), SourceMap())
+    for entry in manifest["compile_order"]:
+        compiler.compile_file(str(rdl / entry["rdl_file"]))
+    assert compiler.elaborate(top_def_name=manifest["top"]).top.find_by_path("u_b.nested.ctrl") is not None
+
+
+def _ral_case(tmp_path, members, calls, *, extra="", create=True):
+    init = 'default_map = create_map("d", 0, 4, UVM_LITTLE_ENDIAN);' if create else ""
+    (tmp_path / "main.sv").write_text(f"""
+class reg_t #(parameter int BW=8) extends uvm_reg;
+    rand uvm_reg_field flag;
+    function new(string name); super.new(name, 32, 0); endfunction
+    function void build(); flag.configure(this, BW, 0, "RW", 0, 0, 1, 1, 0); endfunction
+endclass
+{extra}
+class top_blk extends uvm_reg_block;
+    {members}
+    function void build(); {init} {calls} endfunction
+endclass
+""")
+    mp = _write_map_rows(tmp_path / "soc.xlsx", "soc", [["SUBMAP", "u", "0", "4K", "RAL", "main.sv", "top_blk"]])
+    code, bag = run_map_doc(mp, tmp_path / "out", targets=["rdl"])
+    assert code == 0 and not bag.warnings, bag.format_text()
+    return (tmp_path / "out/rdl/top_blk.rdl").read_text()
+
+
+def test_ral_signed_logical_shift(tmp_path):
+    text = _ral_case(
+        tmp_path, "localparam int OFF = (32'sh80000000 >> 28) & 32'hFF; reg_t ctrl;", "default_map.add_reg(ctrl, OFF);"
+    )
+    assert "ctrl @ 0x8;" in text
+
+
+def test_ral_child_block_specializations(tmp_path):
+    text = _ral_case(
+        tmp_path,
+        "child #(16) u1; child #(32) u2;",
+        "default_map.add_submap(u1.default_map, 0); default_map.add_submap(u2.default_map, 256);",
+        extra="""
+class child #(parameter int OFF=4) extends uvm_reg_block;
+    reg_t ctrl;
+    function void build();
+        default_map = create_map("d", 0, 4, UVM_LITTLE_ENDIAN);
+        default_map.add_reg(ctrl, OFF);
+    endfunction
+endclass""",
+    )
+    assert "ctrl @ 0x10;" in text and "ctrl @ 0x20;" in text
+
+
+def test_ral_named_parameter(tmp_path):
+    text = _ral_case(
+        tmp_path,
+        "reg_t #(.BW(4 + (2 * 4))) ctrl; reg_t other;",
+        "default_map.add_reg(ctrl, 0); default_map.add_reg(other, 8);",
+    )
+    assert "flag[11:0]" in text and "ctrl @ 0x0;" in text
+
+
+def test_ral_first_map_alias_and_scale(tmp_path):
+    text = _ral_case(
+        tmp_path,
+        "reg_t ctrl, other; uvm_reg_map apb;",
+        'apb = create_map("apb", 0, 4, UVM_LITTLE_ENDIAN, 0); default_map.add_reg(ctrl, 2); apb.add_reg(other, 0);',
+        create=False,
+    )
+    assert "ctrl @ 0x8;" in text and "other @ 0x0;" in text
+
+
+@pytest.mark.parametrize("argument", ["16", ".OFF(8 + 8)"])
+def test_ral_helper_parameters_shadow_class_constants(tmp_path, argument):
+    text = _ral_case(
+        tmp_path,
+        """reg_t ctrl;
+        localparam int OFF=4;
+        function void setup(int OFF); default_map.add_reg(ctrl, OFF); endfunction""",
+        f"setup({argument});",
+    )
+    assert "ctrl @ 0x10;" in text
+
+
+def test_later_property_row_controls_register_layout(tmp_path):
+    xlsx = _write_block_rows(
+        tmp_path / "demo.xlsx",
+        "demo",
+        [
+            _CTRL + ["", "", "reg:regwidth=32"],
+            [""] * 9 + ["reg:regwidth=64"],
+            ["REG", "", "NEXT", "en", "0", "RW", "0"],
+        ],
+    )
+    code, bag, _ = run_block_gen(xlsx, tmp_path / "out", targets=["rdl"])
+    assert code == 0, bag.format_text()
+    assert "NEXT @ 0x8;" in (tmp_path / "out/rdl/demo.rdl").read_text()
+
+
+def test_intr_parity_unset_disables_rtl(tmp_path):
+    xlsx = _write_block_rows(
+        tmp_path / "demo.xlsx",
+        "demo",
+        [["INTR2", "0", "I2", "ev", "[0]", "POS", "", "", "", "!paritycheck"]],
+        parity=True,
+    )
+    code, bag, _ = run_block_gen(xlsx, tmp_path / "out", targets=["rtl"])
+    assert code == 0, bag.format_text()
+    assert ".ev.parity" not in (tmp_path / "out/rtl/demo.sv").read_text()
+
+
+def test_j_reset_expression(tmp_path):
+    xlsx = _write_block_rows(tmp_path / "demo.xlsx", "demo", [_CTRL + ["", "", "reset=1 << 2"]])
+    code, bag, _ = run_block_gen(xlsx, tmp_path / "out", targets=["rdl", "rtl"])
+    assert code == 0, bag.format_text()
+    assert "reset = 0x4;" in (tmp_path / "out/rdl/demo.rdl").read_text()
+
+
+@pytest.mark.parametrize("keyword", ["tri", "fork", "join_any", "endproperty"])
+def test_reject_sv_module_keywords(tmp_path, keyword):
+    xlsx = _write_block_rows(tmp_path / "demo.xlsx", keyword, [_CTRL])
+    code, bag, _ = run_block_gen(xlsx, tmp_path / "out", targets=["rtl"])
+    assert code == 1 and any(d.code == "E002_INVALID_IDENT" for d in bag.errors)
+
+
+@pytest.mark.parametrize("command", ["gen", "doc"])
+def test_strict_export_stops_before_publishing(tmp_path, command):
+    block = generate_block_template(tmp_path / "demo.xlsx", with_examples=True)
+    sheet = (
+        block
+        if command == "gen"
+        else _write_map_rows(tmp_path / "soc.xlsx", "soc", [["SUBMAP", "u", "0", "4K", "XLSX", block.name]])
+    )
+    out = tmp_path / "out"
+    result = CliRunner().invoke(main, [command, str(sheet), "-o", str(out), "--targets", "rdl,ipxact", "--strict"])
+    assert result.exit_code == 1 and "W_IPXACT_MEM_DROPPED" in result.output, result.output
+    assert not (out / "rdl").exists() and not (out / "ipxact").exists()
+
+
+def test_publish_rolls_back_late_replace_error(tmp_path, monkeypatch):
+    import os
+
+    block = _write_block_rows(tmp_path / "demo.xlsx", "demo", [_CTRL])
+    out = tmp_path / "out"
+    (out / "rdl").mkdir(parents=True)
+    old = out / "rdl/demo.rdl"
+    old.write_text("previous")
+    replace = os.replace
+
+    def fail_uvm(src, dst):
+        if Path(dst) == out / "uvm/demo_ral.sv":
+            raise OSError("simulated I/O failure")
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_uvm)
+    code, _, _ = run_block_gen(block, out, targets=["rdl", "uvm"])
+    assert code == 3
+    assert old.read_text() == "previous"
+    assert not (out / "uvm").exists()
+
+
+def test_ral_register_helper_width_uses_caller_argument(tmp_path):
+    text = _ral_case(
+        tmp_path,
+        "custom_reg ctrl;",
+        "default_map.add_reg(ctrl, 0);",
+        extra="""
+class custom_reg extends uvm_reg;
+    rand uvm_reg_field flag;
+    function new(string name); super.new(name, 32, 0); endfunction
+    function void setup(int w, int bitpos=4); flag.configure(this, w, bitpos, "RW", 0, 0, 1, 1, 0); endfunction
+    function void build(); setup(8); endfunction
+endclass""",
+    )
+    assert "flag[11:4]" in text
+
+
+def test_ral_arithmetic_and_logical_right_shift():
+    assert _eval_sv_int("8'sh80 >> 2", {}) == 32
+    assert _eval_sv_int("8'sh80 >>> 2", {}) == -32
+    assert _eval_sv_int("(16'hFF00 | 16'hAA) >> 8", {}) == 255
+
+
+def test_ral_dependent_parameters_recomputed_for_submap(tmp_path):
+    text = _ral_case(
+        tmp_path,
+        "child #(.BASE(8)) sub;",
+        "default_map.add_submap(sub.default_map, 0);",
+        extra="""
+class child #(parameter int BASE=2, parameter int STEP=(BASE + 4)) extends uvm_reg_block;
+    localparam int ADDR = STEP * 4;
+    reg_t #(STEP) ctrl;
+    function void build();
+        default_map = create_map("d", 0, 4, UVM_LITTLE_ENDIAN);
+        default_map.add_reg(ctrl, ADDR);
+    endfunction
+endclass""",
+    )
+    assert "ctrl @ 0x30;" in text and "flag[11:0]" in text
+
+
+def test_ral_logical_shift_by_operand_width():
+    assert _eval_sv_int("8'hFF >> 8", {}) == 0

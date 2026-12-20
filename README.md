@@ -37,6 +37,17 @@ csr_gen gen demo_isp.xlsx -o out/demo_isp --targets rdl,rtl,html,cheader,uvm,ipx
 csr_gen doc soc_top.xlsx -o out/soc_top --targets html,summary,rdl -D EXTRA=1
 ```
 
+### 严格模式与输出文件
+
+`lint --strict` 检查输入和静态诊断。要拦截后端的导出告警，请在实际执行的 `gen` 或 `doc` 命令上加 `--strict`。例如，以下命令在检测到 IP-XACT 丢弃存储器时返回 1，保留原有产物。
+
+```bash
+csr_gen gen demo_isp.xlsx -o out/demo_isp --targets rdl,ipxact --strict
+csr_gen doc soc_top.xlsx -o out/soc_top --targets summary,ipxact --strict
+```
+
+生成器先暂存所有目标，再逐文件替换同名产物。写入失败时会尝试恢复本次替换的文件。输出目录中的其他文件会保留，已失效的本模块中断连线提示会删除。Map 的 `.cache/` 独立更新。请为不同工程选择不同的输出目录，避免同名文件互相覆盖。
+
 ## 双表填表速查
 
 ### Block 表（`@type: block`）
@@ -48,7 +59,7 @@ csr_gen doc soc_top.xlsx -o out/soc_top --targets html,summary,rdl -D EXTRA=1
 - **中断边沿**：`POS`、`NEG`、`BOTH`、`LEVEL`、`NONSTICKY`。
 - **Shadow 语法**：`W`、`R`、`W:<trigger>`、`R:<trigger>`、`W:<t1>; R:<t2>`。
   > **红线说明**：PeakRDL 原生 `buffer_writes` 在提交脉冲到来前，软件读回的是当前 Active 值而非未提交 Pending 值（不支持提交前同寄存器 RMW）。
-- **`RDL_Props`**：分号分隔，支持 `reg:`/`field:`/`mem:`/`rf:` 前缀与 `!key` 取消属性，优先级最高。
+- **`RDL_Props`** 支持 `reg:`、`field:`、`mem:`、`rf:` 前缀与 `!key` 取消属性。按表格行号和单元格内的书写顺序依次生效。J 列的 `reset` 支持独立可求值的 SystemRDL 整数常量表达式，例如 `reset=1 << 2`。启用全局奇偶校验时，普通字段与 INTR 事件都可用 `!paritycheck` 关闭校验。
 - **RTL 辅助产物**：
   - `rtl/<module>_hwif.rpt`：`peakrdl-regblock` 生成的 `hwif_in` / `hwif_out` 端口信号清单报告。
   - `<module>_integration_hints.txt`：当表内含 `INTR(..., stat, ...)` 时输出的逐字段 SV `assign` 连线模板。
@@ -60,6 +71,10 @@ csr_gen doc soc_top.xlsx -o out/soc_top --targets html,summary,rdl -D EXTRA=1
 - **主体 8 列（`A:H`）**：`Kind | InstName | BaseAddr | WindowSize | SourceType | SourcePath | TopName | Desc`。
 - **`Kind`**：`SUBMAP`、`RSVD`、`MEM`。
 - **`SourceType`**：`AUTO`（按扩展名推断）、`XLSX`、`RDL`、`IPXACT`、`RAL`。
+
+手写 RDL 按挂载顺序共享编译上下文。被引用的类型应先定义。同一文件可以通过不同 `TopName` 挂载多次。
+
+`doc --targets rdl` 生成的 `rdl/manifest.json` 用 `compile_order` 记录实际编译顺序。重建时以清单目录为基准，依次编译 `rdl_file` 或通过 IP-XACT 导入器加载 `ipxact_file`，最后用 `top` 指定顶层。每份 RDL 编译单元只列一次，已展开 include。原始 `source` 路径仅用于追溯。
 
 ## 错误与警告码排查表
 
@@ -109,7 +124,7 @@ csr_gen doc soc_top.xlsx -o out/soc_top --targets html,summary,rdl -D EXTRA=1
 | 退出码 | 含义 |
 | :---: | :--- |
 | `0` | 成功（`--strict` 下需同时无 `WARN`） |
-| `1` | 表格语法、静态校验、窗口溢出或地址重叠失败 |
+| `1` | 表格语法、静态校验、窗口溢出或地址重叠失败，或严格模式检测到告警 |
 | `2` | PeakRDL 编译或后端导出异常（已回溯至源坐标） |
 | `3` | CLI 参数、文件 I/O 或环境错误（如缺少 `pyslang`） |
 

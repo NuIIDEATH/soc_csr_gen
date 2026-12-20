@@ -4,6 +4,7 @@ import difflib
 
 from .config import AccessMapConfig
 from .diagnostics import DiagnosticBag, SourceLoc
+from .expander import REG_PROP_WHITELIST
 from .loader import SheetData
 from .models import (
     BindNode,
@@ -136,7 +137,39 @@ def _parse_bool(val: str, default: bool, key: str, loc: SourceLoc, bag: Diagnost
     return default
 
 
-def parse_block_sheet(sheet: SheetData, cfg: AccessMapConfig, bag: DiagnosticBag) -> BlockIR | None:
+def _append_field(parent: RegNode | IntrGroupNode, fn: FieldNode) -> None:
+    """Record register operations as each row is read, including field rows."""
+    if isinstance(parent, RegNode):
+        parent.fields.append(fn)
+        props, unset = parent.raw_props, parent.raw_unset
+    else:
+        parent.events.append(fn)
+        props, unset = parent.rdl_props, parent.unset_props
+    field_ops = []
+    for op, key, value in fn.raw_prop_ops:
+        if not key.startswith("reg:") and key not in REG_PROP_WHITELIST:
+            field_ops.append((op, key, value))
+            continue
+        fn.raw_props.pop(key, None)
+        fn.raw_unset.discard(key)
+        parent.raw_prop_ops.append((op, key, value))
+        if op == "unset":
+            props.pop(key, None)
+            unset.add(key)
+        else:
+            assert value is not None
+            props[key] = value
+            unset.discard(key)
+    fn.raw_prop_ops = field_ops
+
+
+def parse_block_sheet(
+    sheet: SheetData,
+    cfg: AccessMapConfig,
+    bag: DiagnosticBag,
+    *,
+    cpuif_override: str | None = None,
+) -> BlockIR | None:
     hd = sheet.header_directives
     file_loc = SourceLoc(file=sheet.file, sheet=sheet.sheet, row=1, col="B")
 
@@ -232,21 +265,24 @@ def parse_block_sheet(sheet: SheetData, cfg: AccessMapConfig, bag: DiagnosticBag
                     hint=f"合法值: {', '.join(VALID_RST_STYLES)}。",
                 )
 
-    # @cpuif
+    # @cpuif (valid CLI --cpuif override supersedes header validation)
     cpuif = "apb4-flat"
-    cpuif_entry = hd.get("@cpuif")
-    if cpuif_entry and cpuif_entry[0]:
-        cand = cpuif_entry[0].lower()
-        if cand in VALID_CPUIFS:
-            cpuif = cand
-        else:
-            bag.error(
-                "E001_BAD_HEADER",
-                cpuif_entry[2],
-                f"@cpuif 值 '{cpuif_entry[0]}' 非法。",
-                raw_value=cpuif_entry[0],
-                hint=f"合法值: {', '.join(VALID_CPUIFS)}。",
-            )
+    if cpuif_override is not None:
+        cpuif = cpuif_override.strip().lower()
+    else:
+        cpuif_entry = hd.get("@cpuif")
+        if cpuif_entry and cpuif_entry[0]:
+            cand = cpuif_entry[0].lower()
+            if cand in VALID_CPUIFS:
+                cpuif = cand
+            else:
+                bag.error(
+                    "E001_BAD_HEADER",
+                    cpuif_entry[2],
+                    f"@cpuif 值 '{cpuif_entry[0]}' 非法。",
+                    raw_value=cpuif_entry[0],
+                    hint=f"合法值: {', '.join(VALID_CPUIFS)}。",
+                )
 
     err_if_bad_addr = (
         _parse_bool(hd["@err_if_bad_addr"][0], False, "@err_if_bad_addr", hd["@err_if_bad_addr"][2], bag)
@@ -316,7 +352,7 @@ def parse_block_sheet(sheet: SheetData, cfg: AccessMapConfig, bag: DiagnosticBag
                         raw_value=mv,
                         hint=rsvd_hint,
                     )
-            if j_val and override_raw_props is None:
+            if j_val and override_raw_props is None and override_raw_ops is None:
                 bag.warn(
                     "W002_IGNORED_MASKED_CELL",
                     sheet.cell_loc(row_idx, "J", context=f"{parent_ctx} / Field '{d_val}'"),
@@ -394,7 +430,7 @@ def parse_block_sheet(sheet: SheetData, cfg: AccessMapConfig, bag: DiagnosticBag
         elif override_raw_props is not None:
             raw_props = dict(override_raw_props)
             raw_unset = set(override_raw_unset or set())
-        elif j_val:
+        elif j_val and not is_rsvd:
             try:
                 raw_prop_ops = parse_rdl_props_ops(j_val)
                 for op, k, v in raw_prop_ops:
@@ -472,7 +508,7 @@ def parse_block_sheet(sheet: SheetData, cfg: AccessMapConfig, bag: DiagnosticBag
                 if d_val:
                     fn = parse_field_on_row(row_idx, row, f"Reg '{active_node.name}'")
                     if fn is not None:
-                        active_node.fields.append(fn)
+                        _append_field(active_node, fn)
                 elif any((e_val, f_val, g_val, i_val)):
                     bag.error(
                         "E012_BAD_SYNTAX",
@@ -512,7 +548,7 @@ def parse_block_sheet(sheet: SheetData, cfg: AccessMapConfig, bag: DiagnosticBag
                 if d_val:
                     fn = parse_field_on_row(row_idx, row, f"INTR '{active_node.name}'", is_intr_event=True)
                     if fn is not None:
-                        active_node.events.append(fn)
+                        _append_field(active_node, fn)
                 elif any((e_val, f_val, g_val)):
                     bag.error(
                         "E012_BAD_SYNTAX",
@@ -824,7 +860,21 @@ def parse_block_sheet(sheet: SheetData, cfg: AccessMapConfig, bag: DiagnosticBag
             rf_props: dict[str, str | bool] = {}
             if j_val:
                 try:
-                    rf_props, _ = parse_rdl_props(j_val)
+                    for op, pk, pv in parse_rdl_props_ops(j_val):
+                        if pk.startswith(("field:", "mem:")):
+                            bag.error(
+                                "E012_BAD_SYNTAX",
+                                sheet.cell_loc(row_idx, "J", context=f"REGFILE '{name}'"),
+                                f"REGFILE 不支持跨作用域属性前缀 '{pk}'。",
+                                raw_value=j_val,
+                            )
+                            continue
+                        norm_k = pk[3:] if pk.startswith("rf:") else (pk[4:] if pk.startswith("reg:") else pk)
+                        if op == "unset":
+                            rf_props.pop(norm_k, None)
+                        else:
+                            assert pv is not None
+                            rf_props[norm_k] = pv
                 except ValueError as exc:
                     bag.error(
                         "E012_BAD_SYNTAX",
@@ -874,6 +924,14 @@ def parse_block_sheet(sheet: SheetData, cfg: AccessMapConfig, bag: DiagnosticBag
                     hint=f"合法值: {', '.join(VALID_RSVD_MODES)}。",
                 )
                 mode = "gap"
+            if mode == "blackbox" and rf_stack:
+                bag.error(
+                    "E012_BAD_SYNTAX",
+                    sheet.cell_loc(row_idx, "A", context=f"RSVD '{name}'"),
+                    f"REGFILE '{rf_stack[-1].name}' 内禁止放置 RSVD(blackbox)（SystemRDL 2.0 禁止在 regfile 内定义 mem）。",
+                    raw_value=a_val,
+                    hint="请改用 RSVD(gap) / RSVD(razwi)，或移至 REGFILE 外部。",
+                )
             size_bytes = 0
             if not e_val:
                 bag.error(
@@ -915,6 +973,16 @@ def parse_block_sheet(sheet: SheetData, cfg: AccessMapConfig, bag: DiagnosticBag
         # MEM
         if base == "MEM":
             _check_masked_cols(sheet, row_idx, row, "MEM", f"MEM '{name}'", bag)
+            if rf_stack:
+                bag.error(
+                    "E012_BAD_SYNTAX",
+                    sheet.cell_loc(row_idx, "A", context=f"MEM '{name}'"),
+                    f"REGFILE '{rf_stack[-1].name}' 内禁止放置 MEM（SystemRDL 2.0 禁止在 regfile 内定义 mem）。",
+                    raw_value=a_val,
+                    hint="请将 MEM 移至 REGFILE 外部（Block 顶层）。",
+                )
+                active_node = None
+                continue
             if stride is not None:
                 bag.error(
                     "E012_BAD_SYNTAX",
@@ -961,7 +1029,21 @@ def parse_block_sheet(sheet: SheetData, cfg: AccessMapConfig, bag: DiagnosticBag
             mem_props: dict[str, str | bool] = {}
             if j_val:
                 try:
-                    mem_props, _ = parse_rdl_props(j_val)
+                    for op, pk, pv in parse_rdl_props_ops(j_val):
+                        if pk.startswith(("field:", "rf:")):
+                            bag.error(
+                                "E012_BAD_SYNTAX",
+                                sheet.cell_loc(row_idx, "J", context=f"MEM '{name}'"),
+                                f"MEM 不支持跨作用域属性前缀 '{pk}'。",
+                                raw_value=j_val,
+                            )
+                            continue
+                        norm_k = pk[4:] if pk.startswith(("mem:", "reg:")) else pk
+                        if op == "unset":
+                            mem_props.pop(norm_k, None)
+                        else:
+                            assert pv is not None
+                            mem_props[norm_k] = pv
                 except ValueError as exc:
                     bag.error(
                         "E012_BAD_SYNTAX",
@@ -1070,7 +1152,6 @@ def parse_block_sheet(sheet: SheetData, cfg: AccessMapConfig, bag: DiagnosticBag
                             )
 
             first_intr_is_rsvd = bool(d_val and d_val.lower() in RESERVED_FIELD_NAMES)
-            from .expander import REG_PROP_WHITELIST
 
             filtered_j_ops = [(op, k, v) for op, k, v in parsed_j_ops if k not in ("stride", "suffix")]
             event_ops: list[tuple[str, str, str | bool | None]] = []
@@ -1083,27 +1164,14 @@ def parse_block_sheet(sheet: SheetData, cfg: AccessMapConfig, bag: DiagnosticBag
                 group_props = {}
                 group_unset = set()
                 for op, pk, pv in filtered_j_ops:
-                    if pk.startswith("reg:") or pk in REG_PROP_WHITELIST:
-                        group_ops.append((op, pk, pv))
-                        if op == "unset":
-                            group_unset.add(pk)
-                            group_props.pop(pk, None)
-                        else:
-                            assert pv is not None
-                            group_props[pk] = pv
-                            group_unset.discard(pk)
-                    elif op == "set":
-                        bag.warn(
-                            "W002_IGNORED_MASKED_CELL",
+                    if pk.startswith(("mem:", "rf:", "field:")):
+                        bag.error(
+                            "E012_BAD_SYNTAX",
                             sheet.cell_loc(row_idx, "J", context=f"INTR '{name}' / Field '{d_val}'"),
-                            f"保留位 '{d_val}' 同行 J 列包含非寄存器级属性 '{pk}'，已被忽略。",
+                            f"保留位 '{d_val}' 同行不支持跨作用域属性前缀 '{pk}'。",
                             raw_value=j_val,
                         )
-            else:
-                # Extract group-level reg props (e.g., reg:regwidth=64, regwidth=64) before expansion (M03)
-                group_props = {}
-                group_unset = set()
-                for op, pk, pv in filtered_j_ops:
+                        continue
                     if pk.startswith("reg:") or pk in REG_PROP_WHITELIST:
                         group_ops.append((op, pk, pv))
                         if op == "unset":
@@ -1114,7 +1182,16 @@ def parse_block_sheet(sheet: SheetData, cfg: AccessMapConfig, bag: DiagnosticBag
                             group_props[pk] = pv
                             group_unset.discard(pk)
                     else:
-                        event_ops.append((op, pk, pv))
+                        bag.warn(
+                            "W002_IGNORED_MASKED_CELL",
+                            sheet.cell_loc(row_idx, "J", context=f"INTR '{name}' / Field '{d_val}'"),
+                            f"保留位 '{d_val}' 同行 J 列包含非寄存器级属性 '{'!' + pk if op == 'unset' else pk}'，已被忽略。",
+                            raw_value=j_val,
+                        )
+            else:
+                group_props = {}
+                group_unset = set()
+                event_ops = filtered_j_ops
             ig = IntrGroupNode(
                 loc=sheet.cell_loc(row_idx, "C", context=f"INTR '{name}'"),
                 cell_locs={
@@ -1143,7 +1220,7 @@ def parse_block_sheet(sheet: SheetData, cfg: AccessMapConfig, bag: DiagnosticBag
                     override_raw_ops=[] if first_intr_is_rsvd else event_ops,
                 )
                 if fn is not None:
-                    ig.events.append(fn)
+                    _append_field(ig, fn)
             elif any((e_val, f_val, g_val)):
                 bag.error(
                     "E012_BAD_SYNTAX",
@@ -1195,9 +1272,15 @@ def parse_block_sheet(sheet: SheetData, cfg: AccessMapConfig, bag: DiagnosticBag
             try:
                 parsed_reg_ops = parse_rdl_props_ops(j_val)
                 if first_is_rsvd:
-                    from .expander import REG_PROP_WHITELIST
-
                     for op, pk, pv in parsed_reg_ops:
+                        if pk.startswith(("mem:", "rf:", "field:")):
+                            bag.error(
+                                "E012_BAD_SYNTAX",
+                                sheet.cell_loc(row_idx, "J", context=f"{base} '{name}' / Field '{d_val}'"),
+                                f"保留位 '{d_val}' 同行不支持跨作用域属性前缀 '{pk}'。",
+                                raw_value=j_val,
+                            )
+                            continue
                         if pk.startswith("reg:") or pk in REG_PROP_WHITELIST:
                             reg_raw_ops.append((op, pk, pv))
                             if op == "unset":
@@ -1207,11 +1290,11 @@ def parse_block_sheet(sheet: SheetData, cfg: AccessMapConfig, bag: DiagnosticBag
                                 assert pv is not None
                                 reg_raw_props[pk] = pv
                                 reg_raw_unset.discard(pk)
-                        elif op == "set":
+                        else:
                             bag.warn(
                                 "W002_IGNORED_MASKED_CELL",
                                 sheet.cell_loc(row_idx, "J", context=f"{base} '{name}' / Field '{d_val}'"),
-                                f"保留位 '{d_val}' 同行 J 列包含非寄存器级属性 '{pk}'，已被忽略。",
+                                f"保留位 '{d_val}' 同行 J 列包含非寄存器级属性 '{'!' + pk if op == 'unset' else pk}'，已被忽略。",
                                 raw_value=j_val,
                             )
                 else:
@@ -1260,7 +1343,7 @@ def parse_block_sheet(sheet: SheetData, cfg: AccessMapConfig, bag: DiagnosticBag
                 override_raw_ops=[] if first_is_rsvd else None,
             )
             if fn is not None:
-                reg.fields.append(fn)
+                _append_field(reg, fn)
         elif any((e_val, f_val, g_val, i_val)):
             bag.error(
                 "E012_BAD_SYNTAX",

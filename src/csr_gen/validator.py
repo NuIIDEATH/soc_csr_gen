@@ -71,6 +71,15 @@ def _validate_indices(
 ) -> bool:
     indices = _extract_indices(seg)
     if not indices:
+        if dims:
+            bag.error(
+                "E301_BAD_SHADOW_TRIGGER",
+                tloc,
+                f"Shadow 触发源 '{trig}' 引用数组对象 '{_strip_index(seg)}' 时缺少必需的下标（需要 {len(dims)} 维）。",
+                raw_value=trig,
+                related_loc=target_loc,
+            )
+            return False
         return True
     if not dims:
         bag.error(
@@ -120,8 +129,10 @@ def _validate_reg_fields(
     cfg: AccessMapConfig,
     bag: DiagnosticBag,
     parity_default: bool,
+    *,
+    in_external: bool = False,
 ) -> None:
-    if reg.external and (
+    if (reg.external or in_external) and (
         reg.shadow is not None
         or reg.rdl_props.get("buffer_writes") is True
         or reg.rdl_props.get("buffer_reads") is True
@@ -129,7 +140,7 @@ def _validate_reg_fields(
         bag.error(
             "E105_EXT_REG_SHADOW",
             reg.cell_locs.get("shadow", reg.cell_locs.get("props", reg.loc)),
-            f"EXT_REG '{reg.name}' 禁止叠加 Shadow / buffer_writes / buffer_reads 属性。",
+            f"EXT_REG / REGFILE(external) 中的寄存器 '{reg.name}' 禁止叠加 Shadow / buffer_writes / buffer_reads 属性。",
         )
 
     non_rsvd = [f for f in reg.fields if not f.is_reserved]
@@ -296,8 +307,16 @@ def _validate_reg_fields(
                 )
             elif pol == "zero_only":
                 if fn.reset_val is None:
-                    fn.reset_val = 0
-                    fn.reset_raw = "0"
+                    if "reset" in fn.unset_props:
+                        bag.error(
+                            "E103_RESET_INVALID",
+                            fn.cell_locs.get("props", fn.loc),
+                            f"字段 '{fn.name}' (Access={fn.access}) 的 reset_policy 为 zero_only，不能使用 !reset 取消复位值。",
+                            raw_value="!reset",
+                        )
+                    else:
+                        fn.reset_val = 0
+                        fn.reset_raw = "0"
                 elif fn.reset_val != 0:
                     bag.error(
                         "E103_RESET_INVALID",
@@ -323,7 +342,10 @@ def _validate_reg_fields(
                 f"纯组合线网字段 '{fn.name}' (sw=r; hw=w 无 we) 显式开启了 paritycheck。",
                 hint="组合输入无存储体，建议移除 paritycheck=true 或使用 !paritycheck。",
             )
-        _ = parity_default
+        # Removing a local assignment alone would inherit the addrmap default.
+        if parity_default and "paritycheck" in fn.unset_props:
+            fn.rdl_props["paritycheck"] = False
+            fn.unset_props.discard("paritycheck")
 
 
 def _collect_udps(block: BlockIR) -> None:
@@ -399,8 +421,9 @@ def _validate_scope(
     parent_regfiles: dict[str, RegFileNode],
     parent_enums: dict[str, EnumNode],
     initial_seen: dict[str, SourceLoc] | None = None,
-) -> int:
-    """Validate a scope (Pass 1, 2, 3) and return its total aligned size in bytes."""
+    in_external: bool = False,
+) -> tuple[int, int]:
+    """Validate a scope (Pass 1, 2, 3) and return (total_span_bytes, concrete_rdl_span_bytes)."""
     local_signals: dict[str, SignalNode] = {}
     local_regs: dict[str, RegNode] = {}
     local_regfiles: dict[str, RegFileNode] = {}
@@ -483,6 +506,7 @@ def _validate_scope(
 
     # Pass 1 & 2
     cursor = 0
+    concrete_cursor = 0
     placed: list[tuple[int, int, str, SourceLoc]] = []  # (start, end, name, loc)
 
     def check_overlap(start: int, end: int, name: str, loc: SourceLoc) -> None:
@@ -501,7 +525,7 @@ def _validate_scope(
 
     for item in items:
         if isinstance(item, RegNode):
-            _validate_reg_fields(item, default_regwidth, cfg, bag, parity_default)
+            _validate_reg_fields(item, default_regwidth, cfg, bag, parity_default, in_external=in_external)
             eff_rw = item.regwidth if (item.regwidth is not None and _is_valid_width(item.regwidth)) else default_regwidth
             eff_aw = item.accesswidth if (item.accesswidth is not None and _is_valid_width(item.accesswidth)) else default_regwidth
             elem_size = eff_rw // 8
@@ -547,6 +571,7 @@ def _validate_scope(
             item.computed_size = total_size
             check_overlap(addr, addr + total_size, item.name, item.cell_locs.get("offset", item.loc))
             cursor = max(cursor, addr + total_size)
+            concrete_cursor = max(concrete_cursor, addr + total_size)
 
         elif isinstance(item, MemNode):
             # SystemRDL 2.0: mem word stride is next power-of-2 >= ceil(memwidth / 8)
@@ -575,6 +600,7 @@ def _validate_scope(
             item.computed_size = total_size
             check_overlap(addr, addr + total_size, item.name, item.cell_locs.get("offset", item.loc))
             cursor = max(cursor, addr + total_size)
+            concrete_cursor = max(concrete_cursor, addr + total_size)
 
         elif isinstance(item, RsvdNode):
             align = max(1, default_regwidth // 8)
@@ -602,7 +628,7 @@ def _validate_scope(
                     f"REGFILE '{item.name}' 不包含任何寄存器、存储器或子 REGFILE 定义。",
                     hint="请在 REGFILE 内添加至少一个地址对象，或删除空 REGFILE。",
                 )
-            elem_size = _validate_scope(
+            elem_size, concrete_elem_size = _validate_scope(
                 item.children,
                 default_regwidth,
                 cfg,
@@ -612,9 +638,40 @@ def _validate_scope(
                 all_regs,
                 all_regfiles,
                 all_enums,
+                in_external=in_external or item.external,
             )
             n_elems = _total_elems(item.array_dims)
             rf_base_align = max(1, default_regwidth // 8)
+            # B10: Honor explicit `alignment` on RegFileNode in layout & alignment checks
+            rf_explicit_align = 1
+            if "alignment" in item.rdl_props:
+                al_raw = item.rdl_props["alignment"]
+                if isinstance(al_raw, bool):
+                    bag.error(
+                        "E012_BAD_SYNTAX",
+                        item.cell_locs.get("props", item.loc),
+                        f"REGFILE '{item.name}' 的 alignment 必须是正的 2 的幂整数。",
+                        raw_value=str(al_raw),
+                    )
+                else:
+                    try:
+                        al_v = int(str(al_raw), 0)
+                        if al_v <= 0 or (al_v & (al_v - 1)) != 0:
+                            raise ValueError("not pow2")
+                        rf_explicit_align = al_v
+                    except ValueError:
+                        bag.error(
+                            "E012_BAD_SYNTAX",
+                            item.cell_locs.get("props", item.loc),
+                            f"REGFILE '{item.name}' 的 alignment '{al_raw}' 必须是正的 2 的幂整数。",
+                            raw_value=str(al_raw),
+                        )
+
+            # B2: If array REGFILE has trailing RSVD(gap) extending elem_size beyond concrete RDL children,
+            # materialize explicit stride so emitted RDL matches validator layout.
+            if item.array_dims and item.stride is None and elem_size > concrete_elem_size:
+                item.stride = elem_size
+
             if item.stride is not None:
                 if item.stride < elem_size:
                     bag.error(
@@ -634,7 +691,7 @@ def _validate_scope(
             else:
                 total_size = n_elems * elem_size
 
-            align = _next_pow2(total_size) if item.external else rf_base_align
+            align = max(_next_pow2(total_size) if item.external else rf_base_align, rf_explicit_align)
             if item.offset is not None:
                 addr = item.offset
             elif item.rel_offset is not None:
@@ -666,6 +723,8 @@ def _validate_scope(
             if total_size > 0:
                 check_overlap(addr, addr + total_size, item.name, item.cell_locs.get("offset", item.loc))
                 cursor = max(cursor, addr + total_size)
+                concrete_end = addr + (n_elems * item.stride if item.stride is not None else n_elems * concrete_elem_size)
+                concrete_cursor = max(concrete_cursor, concrete_end)
 
     # Pass 3: cross-symbol reference checks
     def _trig_loc(reg_item: RegNode) -> SourceLoc:
@@ -718,6 +777,7 @@ def _validate_scope(
                     )
                     return
                 if tail:
+                    _validate_indices(tail[0], [], trig, tloc, ch.loc, bag)
                     fld_name = _strip_index(tail[0])
                     if not any(f.name == fld_name and not f.is_reserved for f in ch.fields):
                         bag.error(
@@ -788,6 +848,7 @@ def _validate_scope(
                         related_loc=target_reg.loc,
                     )
                 elif len(parts) == 2:
+                    _validate_indices(parts[1], [], trig, tloc, target_reg.loc, bag)
                     fld_name = _strip_index(parts[1])
                     if not any(f.name == fld_name and not f.is_reserved for f in target_reg.fields):
                         bag.error(
@@ -825,14 +886,23 @@ def _validate_scope(
                         f"字段 '{fn.name}' 的 resetsignal '{rst_sig}' 未声明。",
                         raw_value=rst_sig,
                     )
-                elif all_signals[rst_sig].props.get("field_reset") is not True:
-                    bag.error(
-                        "E302_BAD_RESET_SIGNAL",
-                        fn.cell_locs.get("props", fn.loc),
-                        f"信号 '{rst_sig}' 用作 resetsignal 但缺少 field_reset 属性。",
-                        raw_value=rst_sig,
-                        related_loc=all_signals[rst_sig].loc,
+                else:
+                    sig_props = all_signals[rst_sig].props
+                    has_pol = (sig_props.get("activehigh") is True) or (sig_props.get("activelow") is True)
+                    has_rst_timing = (
+                        (sig_props.get("field_reset") is True)
+                        or (sig_props.get("async") is True)
+                        or (sig_props.get("sync") is True)
                     )
+                    if not has_pol or not has_rst_timing:
+                        bag.error(
+                            "E302_BAD_RESET_SIGNAL",
+                            fn.cell_locs.get("props", fn.loc),
+                            f"信号 '{rst_sig}' 用作 resetsignal 但缺少极性 (activehigh/activelow) 或复位属性 (async/sync/field_reset)。",
+                            raw_value=rst_sig,
+                            related_loc=all_signals[rst_sig].loc,
+                            hint="次级复位信号请在 SIGNAL 行填写 activehigh/activelow 与 async/sync（同层已有 @reset 时无需再写 field_reset）。",
+                        )
 
             # enum check
             if fn.enum_ref:
@@ -860,7 +930,7 @@ def _validate_scope(
                                 related_loc=ei.loc,
                             )
 
-    return cursor
+    return cursor, concrete_cursor
 
 
 def validate_block(block: BlockIR, cfg: AccessMapConfig, bag: DiagnosticBag) -> BlockIR:
