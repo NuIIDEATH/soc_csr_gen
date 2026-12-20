@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import difflib
+import itertools
 import re
 from typing import Any
 
@@ -20,7 +21,7 @@ from .models import (
     ScopeItem,
     SignalNode,
 )
-from .syntax import parse_inline_enum
+from .syntax import parse_inline_enum, parse_reset
 
 VALID_INTR_COMPONENTS = frozenset({"raw", "en", "mask", "stat", "force", "clr", "halten", "haltmask"})
 DEFAULT_INTR_SUFFIX: dict[str, str] = {
@@ -70,57 +71,109 @@ def _route_props(
     raw_unset: set[str],
     reg: RegNode,
     field: FieldNode | None,
+    *,
+    raw_ops: list[tuple[str, str, str | bool | None]] | None = None,
+    bag: DiagnosticBag | None = None,
+    loc: SourceLoc | None = None,
 ) -> None:
-    """Route properties with explicit prefixes (reg:/field:/mem:/rf:) or reg whitelist."""
-    for k, v in raw_props.items():
-        if k.startswith("reg:"):
-            rk = k[4:]
-            reg.rdl_props[rk] = v
-            reg.unset_props.discard(rk)
-        elif k.startswith("field:"):
-            fk = k[6:]
-            if field is not None:
-                field.rdl_props[fk] = v
-                field.unset_props.discard(fk)
-        elif k.startswith(("mem:", "rf:")):
-            rk = _strip_prefix(k, ("mem:", "rf:"))
-            reg.rdl_props[rk] = v
-            reg.unset_props.discard(rk)
-        elif k in REG_PROP_WHITELIST:
-            reg.rdl_props[k] = v
-            reg.unset_props.discard(k)
-        else:
-            if field is not None:
-                field.rdl_props[k] = v
-                field.unset_props.discard(k)
-            else:
-                reg.rdl_props[k] = v
-                reg.unset_props.discard(k)
+    """Route properties with explicit prefixes (reg:/field:) or reg whitelist in exact source order."""
+    ops: list[tuple[str, str, str | bool | None]]
+    if raw_ops:
+        ops = raw_ops
+    else:
+        ops = [("set", k, v) for k, v in raw_props.items()] + [("unset", k, None) for k in raw_unset]
 
-    for k in raw_unset:
+    err_loc = loc or (field.cell_locs.get("props", field.loc) if field is not None else reg.cell_locs.get("props", reg.loc))
+
+    for op, k, v in ops:
+        if k.startswith(("mem:", "rf:")):
+            if bag is not None:
+                bag.error(
+                    "E012_BAD_SYNTAX",
+                    err_loc,
+                    f"REG/Field 不支持跨作用域属性前缀 '{k}'。",
+                    raw_value=k,
+                )
+            continue
         if k.startswith("reg:"):
             rk = k[4:]
-            reg.rdl_props.pop(rk, None)
-            reg.unset_props.add(rk)
+            if op == "unset":
+                reg.rdl_props.pop(rk, None)
+                reg.unset_props.add(rk)
+            else:
+                assert v is not None
+                reg.rdl_props[rk] = v
+                reg.unset_props.discard(rk)
         elif k.startswith("field:"):
             fk = k[6:]
-            if field is not None:
+            if fk in ("regwidth", "accesswidth", "buffer_writes", "buffer_reads", "wbuffer_trigger", "rbuffer_trigger", "shared", "errextbus"):
+                if bag is not None:
+                    bag.error(
+                        "E012_BAD_SYNTAX",
+                        err_loc,
+                        f"属性 '{fk}' 为寄存器级属性，不能使用 'field:' 前缀。",
+                        raw_value=k,
+                    )
+                continue
+            if field is None:
+                if bag is not None:
+                    bag.error(
+                        "E012_BAD_SYNTAX",
+                        err_loc,
+                        f"当前行无字段，不能使用 'field:' 前缀属性 '{k}'。",
+                        raw_value=k,
+                    )
+                continue
+            if op == "unset":
                 field.rdl_props.pop(fk, None)
                 field.unset_props.add(fk)
-        elif k.startswith(("mem:", "rf:")):
-            rk = _strip_prefix(k, ("mem:", "rf:"))
-            reg.rdl_props.pop(rk, None)
-            reg.unset_props.add(rk)
-        elif k in REG_PROP_WHITELIST:
-            reg.rdl_props.pop(k, None)
-            reg.unset_props.add(k)
-        else:
-            if field is not None:
-                field.rdl_props.pop(k, None)
-                field.unset_props.add(k)
             else:
+                assert v is not None
+                field.rdl_props[fk] = v
+                field.unset_props.discard(fk)
+        elif k in REG_PROP_WHITELIST:
+            if op == "unset":
                 reg.rdl_props.pop(k, None)
                 reg.unset_props.add(k)
+            else:
+                assert v is not None
+                reg.rdl_props[k] = v
+                reg.unset_props.discard(k)
+        else:
+            if field is not None:
+                if op == "unset":
+                    field.rdl_props.pop(k, None)
+                    field.unset_props.add(k)
+                else:
+                    assert v is not None
+                    field.rdl_props[k] = v
+                    field.unset_props.discard(k)
+            else:
+                if op == "unset":
+                    reg.rdl_props.pop(k, None)
+                    reg.unset_props.add(k)
+                else:
+                    assert v is not None
+                    reg.rdl_props[k] = v
+                    reg.unset_props.discard(k)
+
+
+def _expand_hwif_prefixes(scope_path: list[tuple[str, list[int]]]) -> list[str]:
+    if not scope_path:
+        return [""]
+    prefixes = [""]
+    for rf_name, dims in scope_path:
+        next_prefixes: list[str] = []
+        if dims:
+            for p in prefixes:
+                for idxs in itertools.product(*(range(d) for d in dims)):
+                    idx_s = "".join(f"[{i}]" for i in idxs)
+                    next_prefixes.append(f"{p}{rf_name}{idx_s}.")
+        else:
+            for p in prefixes:
+                next_prefixes.append(f"{p}{rf_name}.")
+        prefixes = next_prefixes
+    return prefixes
 
 
 def _expand_intr(
@@ -129,6 +182,7 @@ def _expand_intr(
     cfg: AccessMapConfig,
     bag: DiagnosticBag,
     stat_hints: list[str],
+    scope_path: list[tuple[str, list[int]]] | None = None,
 ) -> tuple[list[RegNode], list[BindNode]]:
     comps = ig.components
     err = False
@@ -152,6 +206,9 @@ def _expand_intr(
         err = True
     if "en" in comps and "mask" in comps:
         bag.error("E104_INTR_INVALID", ig.loc, f"INTR '{ig.name}' 中 'en' 与 'mask' 互斥，不能同时使用。")
+        err = True
+    if "halten" in comps and "haltmask" in comps:
+        bag.error("E104_INTR_INVALID", ig.loc, f"INTR '{ig.name}' 中 'halten' 与 'haltmask' 互斥，不能同时使用。")
         err = True
 
     active_events = [ev for ev in ig.events if not ev.is_reserved]
@@ -260,9 +317,19 @@ def _expand_intr(
             f"INTR '{ig.name}' 自定义 stride (0x{ig.stride:X}) 小于单寄存器字节大小 (0x{eff_reg_bytes:X})。",
             hint=f"请将 stride 调整为 >= 0x{eff_reg_bytes:X}。",
         )
+    eff_aw_bits = explicit_aw if (explicit_aw is not None and explicit_aw >= 8) else default_regwidth
+    eff_aw_bytes = max(1, min(eff_aw_bits, eff_reg_bits) // 8)
+    if ig.stride is not None and ig.stride % eff_aw_bytes != 0:
+        bag.error(
+            "E204_OFFSET_UNALIGNED",
+            ig.cell_locs.get("props", ig.loc),
+            f"INTR '{ig.name}' 自定义 stride (0x{ig.stride:X}) 未按 accesswidth/8 ({eff_aw_bytes}B) 对齐。",
+            raw_value=f"0x{ig.stride:X}",
+        )
 
     raw_idx = comps.index("raw")
     raw_reg_name = f"{ig.name}{suffixes[raw_idx]}"
+    has_stat = "stat" in comps
 
     regs: list[RegNode] = []
     binds: list[BindNode] = []
@@ -286,8 +353,16 @@ def _expand_intr(
             raw_unset=set(ig.unset_props),
             desc=f"{ig.desc} ({comp})" if ig.desc else f"{ig.name} {comp} register",
         )
-        if reg.raw_props or reg.raw_unset:
-            _route_props(reg.raw_props, reg.raw_unset, reg, None)
+        if reg.raw_props or reg.raw_unset or ig.raw_prop_ops:
+            _route_props(
+                reg.raw_props,
+                reg.raw_unset,
+                reg,
+                None,
+                raw_ops=ig.raw_prop_ops or None,
+                bag=bag,
+                loc=ig.cell_locs.get("props", ig.loc),
+            )
         # Pop reg-level resetsignal (if written on fieldless INTR first row) to push down to storage fields
         group_rst_sig = reg.rdl_props.pop("resetsignal", None)
 
@@ -306,14 +381,15 @@ def _expand_intr(
             props: dict[str, str | bool] = {}
             reset_val: int | None = 0
             if comp == "raw":
+                raw_hw = "rw" if has_stat else "w"
                 if not is_sticky:
                     props = {"sw": "r", "hw": "w"}
                     reset_val = None
                 elif has_clr:
-                    props = {"sw": "r", "hw": "w", "precedence": "hw"}
+                    props = {"sw": "r", "hw": raw_hw, "precedence": "hw"}
                     reset_val = 0
                 else:
-                    props = {"sw": "rw", "hw": "w", "onwrite": "woclr", "precedence": "hw"}
+                    props = {"sw": "rw", "hw": raw_hw, "onwrite": "woclr", "precedence": "hw"}
                     reset_val = 0
             elif comp == "en":
                 props = {"sw": "rw", "hw": "r"}
@@ -375,26 +451,43 @@ def _expand_intr(
                 origin="intr",
             )
             if filtered_props or ev.raw_unset:
-                _route_props(filtered_props, ev.raw_unset, reg, fn)
+                _route_props(
+                    filtered_props,
+                    ev.raw_unset,
+                    reg,
+                    fn,
+                    bag=bag,
+                    loc=ev.cell_locs.get("props", ev.loc),
+                )
             reg.fields.append(fn)
 
         if comp == "stat":
             en_or_mask = "en" if "en" in comps else ("mask" if "mask" in comps else None)
-            for ev in active_events:
-                if en_or_mask == "en":
-                    em_name = f"{ig.name}{suffixes[comps.index('en')]}"
-                    stat_hints.append(
-                        f"assign hwif_in.{reg_name}.{ev.name}.next = hwif_out.{raw_reg_name}.{ev.name}.value & hwif_out.{em_name}.{ev.name}.value;"
+            hwif_prefixes = _expand_hwif_prefixes(scope_path or [])
+            for pfx in hwif_prefixes:
+                for ev in active_events:
+                    edge_key = ev.access.upper() or "POS"
+                    edge_spec = cfg.intr_edge.get(edge_key)
+                    ev_sticky = edge_spec.sticky if edge_spec else True
+                    raw_expr = (
+                        f"hwif_out.{pfx}{raw_reg_name}.{ev.name}.value"
+                        if ev_sticky
+                        else f"hwif_in.{pfx}{raw_reg_name}.{ev.name}.next"
                     )
-                elif en_or_mask == "mask":
-                    em_name = f"{ig.name}{suffixes[comps.index('mask')]}"
-                    stat_hints.append(
-                        f"assign hwif_in.{reg_name}.{ev.name}.next = hwif_out.{raw_reg_name}.{ev.name}.value & ~hwif_out.{em_name}.{ev.name}.value;"
-                    )
-                else:
-                    stat_hints.append(
-                        f"assign hwif_in.{reg_name}.{ev.name}.next = hwif_out.{raw_reg_name}.{ev.name}.value;"
-                    )
+                    if en_or_mask == "en":
+                        em_name = f"{ig.name}{suffixes[comps.index('en')]}"
+                        stat_hints.append(
+                            f"assign hwif_in.{pfx}{reg_name}.{ev.name}.next = {raw_expr} & hwif_out.{pfx}{em_name}.{ev.name}.value;"
+                        )
+                    elif en_or_mask == "mask":
+                        em_name = f"{ig.name}{suffixes[comps.index('mask')]}"
+                        stat_hints.append(
+                            f"assign hwif_in.{pfx}{reg_name}.{ev.name}.next = {raw_expr} & ~hwif_out.{pfx}{em_name}.{ev.name}.value;"
+                        )
+                    else:
+                        stat_hints.append(
+                            f"assign hwif_in.{pfx}{reg_name}.{ev.name}.next = {raw_expr};"
+                        )
 
         regs.append(reg)
 
@@ -442,6 +535,8 @@ def _expand_scope(
     *,
     is_root: bool = True,
     parent_symbols: set[str] | None = None,
+    parity_default: bool = False,
+    scope_path: list[tuple[str, list[int]]] | None = None,
 ) -> tuple[list[ScopeItem], list[tuple[str, str, str, SourceLoc]]]:
     """Expand a scope and return (expanded_items, lifted_binds[(target_base, rel_lhs, rhs, loc)])."""
     out: list[ScopeItem] = []
@@ -473,6 +568,8 @@ def _expand_scope(
                 stat_hints,
                 is_root=False,
                 parent_symbols=all_parent_syms | local_syms,
+                parity_default=parity_default,
+                scope_path=[*(scope_path or []), (item.name, list(item.array_dims))],
             )
             item.children = sub_items
             for target_base, sub_lhs, sub_rhs, sub_loc in sub_lifted:
@@ -482,10 +579,62 @@ def _expand_scope(
         elif isinstance(item, MemNode):
             if item.rdl_props:
                 item.rdl_props = {_strip_prefix(k, ("mem:", "reg:")): v for k, v in item.rdl_props.items()}
+                # M04: apply explicit mementries / memwidth from RDL_Props before layout
+                if "mementries" in item.rdl_props:
+                    me_raw = item.rdl_props.pop("mementries")
+                    if isinstance(me_raw, bool):
+                        bag.error(
+                            "E012_BAD_SYNTAX",
+                            item.cell_locs.get("props", item.loc),
+                            f"MEM '{item.name}' 的 mementries 必须是正整数。",
+                            raw_value=str(me_raw),
+                        )
+                    else:
+                        try:
+                            me_val = int(str(me_raw), 0)
+                            if me_val <= 0:
+                                raise ValueError("must be > 0")
+                            item.entries = me_val
+                        except ValueError:
+                            bag.error(
+                                "E012_BAD_SYNTAX",
+                                item.cell_locs.get("props", item.loc),
+                                f"MEM '{item.name}' 的 mementries '{me_raw}' 必须是静态正整数。",
+                                raw_value=str(me_raw),
+                            )
+                if "memwidth" in item.rdl_props:
+                    mw_raw = item.rdl_props.pop("memwidth")
+                    if isinstance(mw_raw, bool):
+                        bag.error(
+                            "E012_BAD_SYNTAX",
+                            item.cell_locs.get("props", item.loc),
+                            f"MEM '{item.name}' 的 memwidth 必须是正整数。",
+                            raw_value=str(mw_raw),
+                        )
+                    else:
+                        try:
+                            mw_val = int(str(mw_raw), 0)
+                            if mw_val <= 0:
+                                raise ValueError("must be > 0")
+                            item.memwidth = mw_val
+                        except ValueError:
+                            bag.error(
+                                "E012_BAD_SYNTAX",
+                                item.cell_locs.get("props", item.loc),
+                                f"MEM '{item.name}' 的 memwidth '{mw_raw}' 必须是静态正整数。",
+                                raw_value=str(mw_raw),
+                            )
             out.append(item)
 
         elif isinstance(item, IntrGroupNode):
-            regs, binds = _expand_intr(item, default_regwidth, cfg, bag, stat_hints)
+            regs, binds = _expand_intr(
+                item,
+                default_regwidth,
+                cfg,
+                bag,
+                stat_hints,
+                scope_path=scope_path,
+            )
             for expanded_reg in regs:
                 _lift_resetsignals(expanded_reg, route_dynamic_bind)
             out.extend(regs)
@@ -547,8 +696,16 @@ def _expand_scope(
 
         elif isinstance(item, RegNode):
             # Route reg-level raw_props first
-            if item.raw_props or item.raw_unset:
-                _route_props(item.raw_props, item.raw_unset, item, None)
+            if item.raw_props or item.raw_unset or item.raw_prop_ops:
+                _route_props(
+                    item.raw_props,
+                    item.raw_unset,
+                    item,
+                    None,
+                    raw_ops=item.raw_prop_ops or None,
+                    bag=bag,
+                    loc=item.cell_locs.get("props", item.loc),
+                )
             # If fieldless first row had `resetsignal`, push down to fields
             reg_rst_sig = item.rdl_props.pop("resetsignal", None)
             if isinstance(reg_rst_sig, str) and reg_rst_sig:
@@ -558,9 +715,9 @@ def _expand_scope(
 
             # Apply Shadow props (keep buffer_writes/buffer_reads on reg; lift triggers to BindNode)
             if item.shadow is not None:
-                if item.shadow.write_buf:
+                if item.shadow.write_buf and "buffer_writes" not in item.unset_props:
                     item.rdl_props.setdefault("buffer_writes", True)
-                if item.shadow.read_buf:
+                if item.shadow.read_buf and "buffer_reads" not in item.unset_props:
                     item.rdl_props.setdefault("buffer_reads", True)
 
             # Expand inline enums & merge field properties
@@ -604,17 +761,86 @@ def _expand_scope(
                         merged[pk] = pv if isinstance(pv, bool) else str(pv)
                     fn.rdl_props = {**merged, **fn.rdl_props}
 
-                # Apply raw_props / raw_unset from RDL_Props (highest priority)
-                if fn.raw_props or fn.raw_unset:
-                    _route_props(fn.raw_props, fn.raw_unset, item, fn)
+                # Apply raw_props / raw_unset from RDL_Props (highest priority, in source order)
+                if fn.raw_props or fn.raw_unset or fn.raw_prop_ops:
+                    _route_props(
+                        fn.raw_props,
+                        fn.raw_unset,
+                        item,
+                        fn,
+                        raw_ops=fn.raw_prop_ops or None,
+                        bag=bag,
+                        loc=fn.cell_locs.get("props", fn.loc),
+                    )
+
+                # H06 & M06: sync reset, encode, paritycheck overrides/unsets
+                if "reset" in fn.unset_props:
+                    fn.reset_val = None
+                    fn.reset_raw = None
+                    fn.reset_lit_width = None
+                    fn.rdl_props.pop("reset", None)
+                elif "reset" in fn.rdl_props:
+                    rst_prop = fn.rdl_props.pop("reset")
+                    if isinstance(rst_prop, bool):
+                        bag.error(
+                            "E012_BAD_SYNTAX",
+                            fn.cell_locs.get("props", fn.loc),
+                            f"字段 '{fn.name}' 的 reset 属性必须是整数或 Verilog 字面量。",
+                            raw_value=str(rst_prop),
+                        )
+                    else:
+                        try:
+                            rv, rw = parse_reset(str(rst_prop))
+                            fn.reset_val = rv
+                            fn.reset_lit_width = rw
+                            fn.reset_raw = str(rst_prop)
+                            fn.cell_locs["reset"] = fn.cell_locs.get("props", fn.loc)
+                        except ValueError as exc:
+                            bag.error(
+                                "E012_BAD_SYNTAX",
+                                fn.cell_locs.get("props", fn.loc),
+                                str(exc),
+                                raw_value=str(rst_prop),
+                            )
+
+                if "encode" in fn.unset_props:
+                    fn.enum_ref = None
+                    fn.rdl_props.pop("encode", None)
+                elif "encode" in fn.rdl_props:
+                    enc_prop = fn.rdl_props.pop("encode")
+                    fn.enum_ref = str(enc_prop).strip()
+                    fn.cell_locs["enum"] = fn.cell_locs.get("props", fn.loc)
+
+                if "paritycheck" in fn.unset_props:
+                    if parity_default:
+                        fn.rdl_props["paritycheck"] = False
+                        fn.unset_props.discard("paritycheck")
 
             # Apply reg-level unset
             for k in list(item.unset_props):
                 item.rdl_props.pop(k, None)
 
+            # M07: if buffer_writes/buffer_reads or triggers were unset/disabled, clear shadow triggers
+            wbuf_active = item.rdl_props.get("buffer_writes") is True
+            rbuf_active = item.rdl_props.get("buffer_reads") is True
+            if not wbuf_active:
+                item.rdl_props.pop("wbuffer_trigger", None)
+                if item.shadow is not None:
+                    item.shadow.write_buf = False
+                    item.shadow.write_trigger = None
+            if not rbuf_active:
+                item.rdl_props.pop("rbuffer_trigger", None)
+                if item.shadow is not None:
+                    item.shadow.read_buf = False
+                    item.shadow.read_trigger = None
+            if "wbuffer_trigger" in item.unset_props and item.shadow is not None:
+                item.shadow.write_trigger = None
+            if "rbuffer_trigger" in item.unset_props and item.shadow is not None:
+                item.shadow.read_trigger = None
+
             # Lift wbuffer_trigger / rbuffer_trigger (from Shadow or RDL_Props) to BindNode
             w_trig = item.rdl_props.pop("wbuffer_trigger", None)
-            if w_trig is None and item.shadow is not None and "wbuffer_trigger" not in item.unset_props:
+            if w_trig is None and wbuf_active and item.shadow is not None and "wbuffer_trigger" not in item.unset_props:
                 w_trig = item.shadow.write_trigger
             if isinstance(w_trig, str) and w_trig:
                 item.lifted_wbuffer_trigger = w_trig
@@ -626,7 +852,7 @@ def _expand_scope(
                 )
 
             r_trig = item.rdl_props.pop("rbuffer_trigger", None)
-            if r_trig is None and item.shadow is not None and "rbuffer_trigger" not in item.unset_props:
+            if r_trig is None and rbuf_active and item.shadow is not None and "rbuffer_trigger" not in item.unset_props:
                 r_trig = item.shadow.read_trigger
             if isinstance(r_trig, str) and r_trig:
                 item.lifted_rbuffer_trigger = r_trig
@@ -704,6 +930,8 @@ def expand_block(block: BlockIR, cfg: AccessMapConfig, bag: DiagnosticBag) -> Bl
         block.stat_assign_hints,
         is_root=True,
         parent_symbols=root_syms,
+        parity_default=block.parity,
+        scope_path=[],
     )
     for _, lhs, rhs, loc in leftover:
         expanded.append(BindNode(loc=loc, expr=f"{lhs} = {rhs};"))

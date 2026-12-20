@@ -54,6 +54,7 @@ class FieldNode(BaseModel):
     # Internal raw props parsed from RDL_Props before merge
     raw_props: dict[str, str | bool] = Field(default_factory=dict)
     raw_unset: set[str] = Field(default_factory=set)
+    raw_prop_ops: list[tuple[str, str, str | bool | None]] = Field(default_factory=list)
 
 
 class RegNode(BaseModel):
@@ -74,6 +75,7 @@ class RegNode(BaseModel):
     unset_props: set[str] = Field(default_factory=set)
     raw_props: dict[str, str | bool] = Field(default_factory=dict)
     raw_unset: set[str] = Field(default_factory=set)
+    raw_prop_ops: list[tuple[str, str, str | bool | None]] = Field(default_factory=list)
     fields: list[FieldNode] = Field(default_factory=list)
     desc: str = ""
     computed_offset: int | None = None
@@ -91,6 +93,7 @@ class IntrGroupNode(BaseModel):
     suffix_list: list[str] | None = None
     rdl_props: dict[str, str | bool] = Field(default_factory=dict)
     unset_props: set[str] = Field(default_factory=set)
+    raw_prop_ops: list[tuple[str, str, str | bool | None]] = Field(default_factory=list)
     events: list[FieldNode] = Field(default_factory=list)
     desc: str = ""
 

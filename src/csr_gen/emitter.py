@@ -168,11 +168,16 @@ def _render_scope_items(items: list[ScopeItem], indent: str) -> list[str]:
 
     for item in addr_nodes:
         if isinstance(item, RsvdNode):
+            lines.append(_src_comment(item.loc, f"RSVD(gap) '{item.name}'", indent))
             off = item.computed_offset if item.computed_offset is not None else (item.offset or 0)
-            lines.append(
-                f"{indent}// RSVD(gap) {item.name}: [0x{off:04X}, 0x{off + item.size_bytes:04X}) ({item.size_bytes}B)"
-                + (f" - {item.desc}" if item.desc else "")
-            )
+            header_line = f"{indent}// RSVD(gap) {item.name}: [0x{off:04X}, 0x{off + item.size_bytes:04X}) ({item.size_bytes}B)"
+            if item.desc:
+                desc_lines = item.desc.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+                lines.append(f"{header_line} - {desc_lines[0]}")
+                for extra_line in desc_lines[1:]:
+                    lines.append(f"{indent}// {extra_line}")
+            else:
+                lines.append(header_line)
         elif isinstance(item, MemNode):
             lines.append(_src_comment(item.loc, f"MEM '{item.name}'", indent))
             off = item.computed_offset if item.computed_offset is not None else item.offset

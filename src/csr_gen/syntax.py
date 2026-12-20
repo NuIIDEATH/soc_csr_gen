@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from decimal import Decimal, InvalidOperation
 
 from .models import KindSpec, ShadowSpec
 
@@ -74,13 +75,120 @@ RDL_KEYWORDS: frozenset[str] = frozenset(
     }
 )
 
+SV_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "always",
+        "always_comb",
+        "always_ff",
+        "always_latch",
+        "and",
+        "assert",
+        "assign",
+        "automatic",
+        "begin",
+        "bit",
+        "break",
+        "buf",
+        "byte",
+        "case",
+        "casex",
+        "casez",
+        "class",
+        "clocking",
+        "const",
+        "continue",
+        "cover",
+        "default",
+        "do",
+        "edge",
+        "else",
+        "end",
+        "endcase",
+        "endclass",
+        "endfunction",
+        "endgenerate",
+        "endinterface",
+        "endmodule",
+        "endpackage",
+        "endprogram",
+        "endtask",
+        "enum",
+        "event",
+        "export",
+        "extern",
+        "final",
+        "for",
+        "foreach",
+        "forever",
+        "function",
+        "generate",
+        "genvar",
+        "if",
+        "import",
+        "initial",
+        "inout",
+        "input",
+        "int",
+        "integer",
+        "interface",
+        "local",
+        "localparam",
+        "logic",
+        "longint",
+        "modport",
+        "module",
+        "nand",
+        "negedge",
+        "new",
+        "nor",
+        "not",
+        "null",
+        "or",
+        "output",
+        "package",
+        "packed",
+        "parameter",
+        "posedge",
+        "priority",
+        "program",
+        "property",
+        "rand",
+        "randc",
+        "real",
+        "reg",
+        "repeat",
+        "return",
+        "sequence",
+        "shortint",
+        "signed",
+        "static",
+        "string",
+        "struct",
+        "super",
+        "task",
+        "this",
+        "time",
+        "typedef",
+        "union",
+        "unique",
+        "unsigned",
+        "var",
+        "virtual",
+        "void",
+        "while",
+        "wire",
+        "xnor",
+        "xor",
+    }
+)
+
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _KIND_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(?:\(([^)]*)\))?$")
 _REGNAME_RE = re.compile(
     r"^([A-Za-z_][A-Za-z0-9_]*)((?:\[\s*[^\]]+\s*\])*)(?:\s*\+=\s*([0-9a-zA-Z_]+))?$"
 )
-_BITS_RANGE_RE = re.compile(r"^\[?\s*(\d+)\s*:\s*(\d+)\s*\]?$")
-_BITS_SINGLE_RE = re.compile(r"^\[?\s*(\d+)\s*\]?$")
+_BITS_RANGE_RE = re.compile(r"^(\[)?\s*(\d+)\s*:\s*(\d+)\s*(\])?$")
+_BITS_SINGLE_RE = re.compile(r"^(\[)?\s*(\d+)\s*(\])?$")
 _VERILOG_LIT_RE = re.compile(r"^(\d+)?'([sS]?[bBoOdDhH])([0-9a-fA-F_]+)$")
 _SIZE_RE = re.compile(r"^(0[xX][0-9a-fA-F_]+|\d[\d_]*(?:\.[\d_]+)?)\s*([kKmMgG]?[bB]?)?$")
 
@@ -99,6 +207,8 @@ VALID_BASES = {
     "BIND",
     "SUBMAP",
 }
+BLOCK_BASES = VALID_BASES - {"SUBMAP"}
+MAP_BASES = {"SUBMAP", "RSVD", "MEM"}
 
 
 def is_valid_ident(name: str) -> tuple[bool, str | None]:
@@ -106,6 +216,15 @@ def is_valid_ident(name: str) -> tuple[bool, str | None]:
         return False, f"标识符 '{name}' 格式非法，必须匹配 ^[A-Za-z_][A-Za-z0-9_]*$。"
     if name.lower() in RDL_KEYWORDS:
         return False, f"标识符 '{name}' 命中 SystemRDL 2.0 保留关键字。"
+    return True, None
+
+
+def is_valid_module_ident(name: str) -> tuple[bool, str | None]:
+    ok, err = is_valid_ident(name)
+    if not ok:
+        return False, err
+    if name in SV_KEYWORDS:
+        return False, f"模块名 '{name}' 命中 SystemVerilog 保留关键字，无法生成合法 RTL 模块。"
     return True, None
 
 
@@ -122,7 +241,12 @@ def parse_int_literal(text: str) -> int:
     return int(s, 10)
 
 
-def parse_kind(raw: str, aliases: dict[str, str] | None = None) -> KindSpec:
+def parse_kind(
+    raw: str,
+    aliases: dict[str, str] | None = None,
+    *,
+    allowed_bases: set[str] | frozenset[str] | None = None,
+) -> KindSpec:
     s = raw.strip()
     if not s:
         return KindSpec(base="REG")
@@ -136,14 +260,18 @@ def parse_kind(raw: str, aliases: dict[str, str] | None = None) -> KindSpec:
             f"无法解析 Kind '{raw}'。合法格式示例: REG, EXT_REG, INTR(raw,en), MEM, REGFILE(external), RSVD(razwi)。"
         )
     base = m.group(1).upper()
-    if base not in VALID_BASES:
+    valid_set = allowed_bases if allowed_bases is not None else VALID_BASES
+    if base not in valid_set:
         raise ValueError(
-            f"未知 Kind '{base}'。合法值: {', '.join(sorted(VALID_BASES))}。"
+            f"当前表格不支持 Kind '{base}'。合法值: {', '.join(sorted(valid_set))}。"
         )
     args_raw = m.group(2)
-    args = [a.strip() for a in args_raw.split(",") if a.strip()] if args_raw else []
-    if args_raw is not None and not args:
-        raise ValueError(f"Kind '{raw}' 的参数括号不能为空。")
+    args: list[str] = []
+    if args_raw is not None:
+        raw_parts = [a.strip() for a in args_raw.split(",")]
+        if not raw_parts or any(not p for p in raw_parts):
+            raise ValueError(f"Kind '{raw}' 的参数列表包含空项或为空括号。")
+        args = raw_parts
     return KindSpec(base=base, args=args)  # type: ignore[arg-type]
 
 
@@ -184,14 +312,18 @@ def parse_bits(raw: str) -> tuple[int, int]:
     s = raw.strip()
     m = _BITS_RANGE_RE.match(s)
     if m:
-        msb = int(m.group(1))
-        lsb = int(m.group(2))
+        if bool(m.group(1)) != bool(m.group(4)):
+            raise ValueError(f"位域 '{raw}' 方括号不匹配。")
+        msb = int(m.group(2))
+        lsb = int(m.group(3))
         if msb < lsb:
             raise ValueError(f"位域 '{raw}' 高位 ({msb}) 不能小于低位 ({lsb})。")
         return msb, lsb
     m = _BITS_SINGLE_RE.match(s)
     if m:
-        bit = int(m.group(1))
+        if bool(m.group(1)) != bool(m.group(3)):
+            raise ValueError(f"位域 '{raw}' 方括号不匹配。")
+        bit = int(m.group(2))
         return bit, bit
     raise ValueError(f"无法解析 Bits '{raw}'。合法格式示例: [7:0], 7:0, [0], 0。")
 
@@ -235,10 +367,13 @@ def parse_size(raw: str) -> int:
             raise ValueError(f"十六进制大小 '{raw}' 不应再附带单位后缀 '{suffix}'。")
         return int(num_s, 16)
     if "." in num_s:
-        val_f = float(num_s) * mult
-        if not val_f.is_integer():
+        try:
+            val_d = Decimal(num_s) * Decimal(mult)
+        except InvalidOperation as exc:
+            raise ValueError(f"无法解析大小 '{raw}'。") from exc
+        if val_d != val_d.to_integral_value():
             raise ValueError(f"大小 '{raw}' 换算后不是整数字节。")
-        return int(val_f)
+        return int(val_d)
     return int(num_s, 10) * mult
 
 
@@ -277,9 +412,13 @@ def parse_shadow(raw: str) -> ShadowSpec | None:
             mode = p.upper()
             trig = None
         if mode == "W":
+            if spec.write_buf:
+                raise ValueError(f"Shadow '{raw}' 重复指定了 W 模式。")
             spec.write_buf = True
             spec.write_trigger = trig
         elif mode == "R":
+            if spec.read_buf:
+                raise ValueError(f"Shadow '{raw}' 重复指定了 R 模式。")
             spec.read_buf = True
             spec.read_trigger = trig
         else:
@@ -318,12 +457,11 @@ def _split_semicolon_quote_aware(raw: str) -> list[str]:
     return parts
 
 
-def parse_rdl_props(raw: str) -> tuple[dict[str, str | bool], set[str]]:
-    """Parse semicolon-separated RDL properties into (props, unset_keys)."""
-    props: dict[str, str | bool] = {}
-    unset: set[str] = set()
+def parse_rdl_props_ops(raw: str) -> list[tuple[str, str, str | bool | None]]:
+    """Parse semicolon-separated RDL properties into ordered operations: ('set', k, v) | ('unset', k, None)."""
+    ops: list[tuple[str, str, str | bool | None]] = []
     if not raw.strip():
-        return props, unset
+        return ops
     for part in _split_semicolon_quote_aware(raw):
         p = part.strip()
         if not p:
@@ -332,24 +470,38 @@ def parse_rdl_props(raw: str) -> tuple[dict[str, str | bool], set[str]]:
             key = p[1:].strip()
             if not key:
                 raise ValueError(f"无效的取消属性语法 '{p}'。")
-            unset.add(key)
-            props.pop(key, None)
+            ops.append(("unset", key, None))
         elif "=" in p:
             key, val = p.split("=", 1)
             key = key.strip()
             val = val.strip()
             if not key:
                 raise ValueError(f"属性名为空: '{p}'。")
+            if not val:
+                raise ValueError(f"属性 '{key}' 的值不能为空: '{p}'。")
             if val.lower() == "true":
-                props[key] = True
+                ops.append(("set", key, True))
             elif val.lower() == "false":
-                props[key] = False
+                ops.append(("set", key, False))
             else:
-                props[key] = val
-            unset.discard(key)
+                ops.append(("set", key, val))
         else:
-            props[p] = True
-            unset.discard(p)
+            ops.append(("set", p, True))
+    return ops
+
+
+def parse_rdl_props(raw: str) -> tuple[dict[str, str | bool], set[str]]:
+    """Parse semicolon-separated RDL properties into (props, unset_keys)."""
+    props: dict[str, str | bool] = {}
+    unset: set[str] = set()
+    for op, key, val in parse_rdl_props_ops(raw):
+        if op == "unset":
+            unset.add(key)
+            props.pop(key, None)
+        else:
+            assert val is not None
+            props[key] = val
+            unset.discard(key)
     return props, unset
 
 

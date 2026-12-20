@@ -57,6 +57,63 @@ def _strip_index(seg: str) -> str:
     return re.sub(r"\[[^\]]*\]", "", seg).strip()
 
 
+def _extract_indices(seg: str) -> list[str]:
+    return [m.group(1).strip() for m in re.finditer(r"\[([^\]]*)\]", seg)]
+
+
+def _validate_indices(
+    seg: str,
+    dims: list[int],
+    trig: str,
+    tloc: SourceLoc,
+    target_loc: SourceLoc,
+    bag: DiagnosticBag,
+) -> bool:
+    indices = _extract_indices(seg)
+    if not indices:
+        return True
+    if not dims:
+        bag.error(
+            "E301_BAD_SHADOW_TRIGGER",
+            tloc,
+            f"Shadow 触发源 '{trig}' 对标量对象 '{_strip_index(seg)}' 使用了数组下标。",
+            raw_value=trig,
+            related_loc=target_loc,
+        )
+        return False
+    if len(indices) != len(dims):
+        bag.error(
+            "E301_BAD_SHADOW_TRIGGER",
+            tloc,
+            f"Shadow 触发源 '{trig}' 下标维数 ({len(indices)}) 与目标 '{_strip_index(seg)}' 维数 ({len(dims)}) 不匹配。",
+            raw_value=trig,
+            related_loc=target_loc,
+        )
+        return False
+    for idx_s, dim in zip(indices, dims, strict=True):
+        try:
+            idx_v = int(idx_s, 0)
+        except ValueError:
+            bag.error(
+                "E301_BAD_SHADOW_TRIGGER",
+                tloc,
+                f"Shadow 触发源 '{trig}' 的下标 '[{idx_s}]' 不是合法整数。",
+                raw_value=trig,
+                related_loc=target_loc,
+            )
+            return False
+        if idx_v < 0 or idx_v >= dim:
+            bag.error(
+                "E301_BAD_SHADOW_TRIGGER",
+                tloc,
+                f"Shadow 触发源 '{trig}' 的下标 [{idx_v}] 超出目标维度 [0..{dim - 1}]。",
+                raw_value=trig,
+                related_loc=target_loc,
+            )
+            return False
+    return True
+
+
 def _validate_reg_fields(
     reg: RegNode,
     default_regwidth: int,
@@ -64,11 +121,15 @@ def _validate_reg_fields(
     bag: DiagnosticBag,
     parity_default: bool,
 ) -> None:
-    if reg.external and reg.shadow is not None:
+    if reg.external and (
+        reg.shadow is not None
+        or reg.rdl_props.get("buffer_writes") is True
+        or reg.rdl_props.get("buffer_reads") is True
+    ):
         bag.error(
             "E105_EXT_REG_SHADOW",
-            reg.cell_locs.get("shadow", reg.loc),
-            f"EXT_REG '{reg.name}' 禁止叠加 Shadow 属性。",
+            reg.cell_locs.get("shadow", reg.cell_locs.get("props", reg.loc)),
+            f"EXT_REG '{reg.name}' 禁止叠加 Shadow / buffer_writes / buffer_reads 属性。",
         )
 
     non_rsvd = [f for f in reg.fields if not f.is_reserved]
@@ -98,26 +159,37 @@ def _validate_reg_fields(
         )
 
     explicit_rw = reg.regwidth
+    explicit_aw = reg.accesswidth
     max_msb = max((f.msb for f in reg.fields), default=0)
 
     if explicit_rw is None and max_msb >= default_regwidth:
         inferred_rw = max(64, _next_pow2(max_msb + 1))
         reg.regwidth = inferred_rw
-        reg.accesswidth = default_regwidth
+        if explicit_aw is None:
+            reg.accesswidth = default_regwidth
+            reg.rdl_props.setdefault("accesswidth", str(default_regwidth))
         reg.rdl_props.setdefault("regwidth", str(inferred_rw))
-        reg.rdl_props.setdefault("accesswidth", str(default_regwidth))
+        eff_inferred_aw = reg.accesswidth if reg.accesswidth is not None else default_regwidth
         bag.warn(
             "W101_WIDE_REG_INFERRED",
             reg.loc,
-            f"寄存器 '{reg.name}' 字段最高位 ({max_msb}) 达到或超过默认 regwidth ({default_regwidth})，已自动推导 regwidth={inferred_rw}; accesswidth={default_regwidth}。",
+            f"寄存器 '{reg.name}' 字段最高位 ({max_msb}) 达到或超过默认 regwidth ({default_regwidth})，已自动推导 regwidth={inferred_rw}; accesswidth={eff_inferred_aw}。",
             hint="如需跨拍原子读写，请按需在 Shadow 列手动配置 W 或 R。",
         )
 
     eff_rw = reg.regwidth if (reg.regwidth is not None and _is_valid_width(reg.regwidth)) else default_regwidth
     eff_aw = reg.accesswidth if (reg.accesswidth is not None and _is_valid_width(reg.accesswidth)) else default_regwidth
     if eff_aw > eff_rw:
-        reg.accesswidth = eff_rw
-        reg.rdl_props["accesswidth"] = str(eff_rw)
+        if explicit_aw is not None:
+            bag.error(
+                "E012_BAD_SYNTAX",
+                reg.cell_locs.get("props", reg.loc),
+                f"寄存器 '{reg.name}' 显式指定的 accesswidth ({eff_aw}) 不能大于 regwidth ({eff_rw})。",
+                raw_value=f"regwidth={eff_rw};accesswidth={eff_aw}",
+            )
+        else:
+            reg.accesswidth = eff_rw
+            reg.rdl_props["accesswidth"] = str(eff_rw)
 
     # O(N log N) sorted interval sweep for bit overlap (including rsvd fields)
     intervals = sorted(reg.fields, key=lambda f: (f.lsb, f.msb))
@@ -336,6 +408,12 @@ def _validate_scope(
     seen_names: dict[str, SourceLoc] = dict(initial_seen or {})
 
     # Pre-register signals, enums, regs, regfiles for Pass 3 cross-refs and Pass 1 dup checks
+    scope_field_reset: tuple[str, SourceLoc] | None = None
+    for s_name, s_node in parent_signals.items():
+        if initial_seen and s_name in initial_seen and s_node.props.get("field_reset") is True:
+            scope_field_reset = (s_name, s_node.loc)
+            break
+
     for item in items:
         if isinstance(item, SignalNode):
             if item.name in seen_names:
@@ -349,6 +427,26 @@ def _validate_scope(
             else:
                 seen_names[item.name] = item.loc
             local_signals[item.name] = item
+            # M09: check field_reset polarity & duplicate field_reset in same hierarchy
+            if item.props.get("field_reset") is True:
+                if (item.props.get("activehigh") is not True) and (item.props.get("activelow") is not True):
+                    bag.error(
+                        "E302_BAD_RESET_SIGNAL",
+                        item.loc,
+                        f"复位信号 '{item.name}' 声明了 field_reset，但缺少 activehigh 或 activelow 极性。",
+                        raw_value=item.name,
+                    )
+                if scope_field_reset is not None and scope_field_reset[0] != item.name:
+                    bag.error(
+                        "E302_BAD_RESET_SIGNAL",
+                        item.loc,
+                        f"同层级已存在默认复位信号 '{scope_field_reset[0]}'，不能重复声明 field_reset 信号 '{item.name}'。",
+                        raw_value=item.name,
+                        related_loc=scope_field_reset[1],
+                        hint="若需额外独立复位信号，请在 SIGNAL 行移除 field_reset 或将 @reset 设为 NONE。",
+                    )
+                else:
+                    scope_field_reset = (item.name, item.loc)
         elif isinstance(item, EnumNode):
             _validate_enum_node(item, bag)
             if item.name in seen_names:
@@ -418,7 +516,14 @@ def _validate_scope(
                         f"数组 '{item.name}' 步长 (0x{item.stride:X}) 小于单元素大小 (0x{elem_size:X})。",
                         hint=f"将步长调整为 >= 0x{elem_size:X}。",
                     )
-                total_size = (n_elems - 1) * item.stride + elem_size
+                if item.stride % align != 0:
+                    bag.error(
+                        "E204_OFFSET_UNALIGNED",
+                        item.cell_locs.get("regname", item.loc),
+                        f"数组 '{item.name}' 步长 (0x{item.stride:X}) 未按 accesswidth/8 ({align}B) 对齐。",
+                        raw_value=f"0x{item.stride:X}",
+                    )
+                total_size = n_elems * item.stride
             else:
                 total_size = n_elems * elem_size
 
@@ -509,6 +614,7 @@ def _validate_scope(
                 all_enums,
             )
             n_elems = _total_elems(item.array_dims)
+            rf_base_align = max(1, default_regwidth // 8)
             if item.stride is not None:
                 if item.stride < elem_size:
                     bag.error(
@@ -517,11 +623,18 @@ def _validate_scope(
                         f"REGFILE 数组 '{item.name}' 步长 (0x{item.stride:X}) 小于单元素大小 (0x{elem_size:X})。",
                         hint=f"将步长调整为 >= 0x{elem_size:X}。",
                     )
-                total_size = (n_elems - 1) * item.stride + elem_size
+                if item.stride % rf_base_align != 0:
+                    bag.error(
+                        "E204_OFFSET_UNALIGNED",
+                        item.cell_locs.get("regname", item.loc),
+                        f"REGFILE 数组 '{item.name}' 步长 (0x{item.stride:X}) 未按 {rf_base_align}B 对齐。",
+                        raw_value=f"0x{item.stride:X}",
+                    )
+                total_size = n_elems * item.stride
             else:
                 total_size = n_elems * elem_size
 
-            align = _next_pow2(total_size) if item.external else max(1, default_regwidth // 8)
+            align = _next_pow2(total_size) if item.external else rf_base_align
             if item.offset is not None:
                 addr = item.offset
             elif item.rel_offset is not None:
@@ -537,6 +650,15 @@ def _validate_scope(
                     f"EXT_REGFILE '{item.name}' (总大小 0x{total_size:X}) 的偏移 0x{addr:04X} 未按 2 的幂对齐 (0x{align:X})。",
                     raw_value=f"0x{addr:04X}",
                     hint=f"建议将 Offset 调整为 0x{suggested:04X}。",
+                )
+            elif not item.external and addr % align != 0:
+                suggested = _align_up(addr, align)
+                bag.error(
+                    "E204_OFFSET_UNALIGNED",
+                    item.cell_locs.get("offset", item.loc),
+                    f"REGFILE '{item.name}' 的偏移 0x{addr:04X} 未按 {align}B 对齐。",
+                    raw_value=f"0x{addr:04X}",
+                    hint=f"建议对齐地址: 0x{suggested:04X}。",
                 )
 
             item.computed_offset = addr
@@ -565,6 +687,7 @@ def _validate_scope(
         tail = rest[1:]
         for ch in rf.children:
             if isinstance(ch, SignalNode) and ch.name == head:
+                _validate_indices(rest[0], [], trig, tloc, ch.loc, bag)
                 if tail:
                     bag.error(
                         "E301_BAD_SHADOW_TRIGGER",
@@ -584,6 +707,7 @@ def _validate_scope(
                     )
                 return
             if isinstance(ch, RegNode) and ch.name == head:
+                _validate_indices(rest[0], ch.array_dims, trig, tloc, ch.loc, bag)
                 if len(tail) > 1:
                     bag.error(
                         "E301_BAD_SHADOW_TRIGGER",
@@ -605,6 +729,7 @@ def _validate_scope(
                         )
                 return
             if isinstance(ch, RegFileNode) and ch.name == head:
+                _validate_indices(rest[0], ch.array_dims, trig, tloc, ch.loc, bag)
                 _validate_regfile_path(ch, tail, trig, reg_item)
                 return
         bag.error(
@@ -634,6 +759,7 @@ def _validate_scope(
             base_trig = _strip_index(parts[0])
             if base_trig in all_signals:
                 sig = all_signals[base_trig]
+                _validate_indices(parts[0], [], trig, tloc, sig.loc, bag)
                 if len(parts) > 1:
                     bag.error(
                         "E301_BAD_SHADOW_TRIGGER",
@@ -651,17 +777,18 @@ def _validate_scope(
                         related_loc=sig.loc,
                     )
             elif base_trig in all_regs:
+                target_reg = all_regs[base_trig]
+                _validate_indices(parts[0], target_reg.array_dims, trig, tloc, target_reg.loc, bag)
                 if len(parts) > 2:
                     bag.error(
                         "E301_BAD_SHADOW_TRIGGER",
                         tloc,
                         f"Shadow 触发源 '{trig}' 存在多余路径段 '{'.'.join(parts[2:])}'。",
                         raw_value=trig,
-                        related_loc=all_regs[base_trig].loc,
+                        related_loc=target_reg.loc,
                     )
                 elif len(parts) == 2:
                     fld_name = _strip_index(parts[1])
-                    target_reg = all_regs[base_trig]
                     if not any(f.name == fld_name and not f.is_reserved for f in target_reg.fields):
                         bag.error(
                             "E301_BAD_SHADOW_TRIGGER",
@@ -671,7 +798,9 @@ def _validate_scope(
                             related_loc=target_reg.loc,
                         )
             elif base_trig in all_regfiles:
-                _validate_regfile_path(all_regfiles[base_trig], parts[1:], trig, item)
+                target_rf = all_regfiles[base_trig]
+                _validate_indices(parts[0], target_rf.array_dims, trig, tloc, target_rf.loc, bag)
+                _validate_regfile_path(target_rf, parts[1:], trig, item)
             else:
                 bag.error(
                     "E301_BAD_SHADOW_TRIGGER",
