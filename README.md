@@ -19,9 +19,12 @@ Excel (.xlsx) -> Loader -> Parser -> Expander -> Validator -> Emitter (.rdl + So
 uv venv --python 3.12 .venv
 uv pip install -e ".[dev]"
 
-# 1. 生成标准模板（可选 --with-examples 预填完整示例）
+# 1. 生成标准模板（可选 --with-examples 预填完整示例；目标已存在时需加 --force）
 csr_gen init demo_isp.xlsx --type block --with-examples
 csr_gen init soc_top.xlsx --type map --with-examples
+# 若要直接验证示例 Map，可先生成其引用的两份子表：
+csr_gen init isp/isp_subsys.xlsx --type block --with-examples
+csr_gen init uart/uart.xlsx --type block --with-examples
 
 # 2. 静态校验（自动识别 Block / Map；Map 支持全量递归校验与 -D 宏定义）
 csr_gen lint demo_isp.xlsx
@@ -30,7 +33,7 @@ csr_gen lint soc_top.xlsx --strict --diag-format json -D EXTRA=1
 # 3. 单模块生成（.rdl + RTL + HTML + C Header + UVM + IP-XACT）
 csr_gen gen demo_isp.xlsx -o out/demo_isp --targets rdl,rtl,html,cheader,uvm,ipxact
 
-# 4. 子系统 / SoC 递归汇总（产出 html/、rdl/、<module>_addr_map.md/.csv 与 <out_dir>/.cache/）
+# 4. 子系统 / SoC 递归汇总（产出 html/、rdl/manifest.json、<module>_addr_map.md/.csv 与 <out_dir>/.cache/）
 csr_gen doc soc_top.xlsx -o out/soc_top --targets html,summary,rdl -D EXTRA=1
 ```
 
@@ -38,7 +41,7 @@ csr_gen doc soc_top.xlsx -o out/soc_top --targets html,summary,rdl -D EXTRA=1
 
 ### Block 表（`@type: block`）
 
-- **表头（Row 1–8）**：`@type`、`@module`、`@regwidth` (`32`/`64`)、`@reset` (`arst_n` + `async_low`/`async_high`/`sync_low`/`sync_high`)、`@cpuif` (`apb4-flat`, `apb3-flat`, `axi4-lite-flat`, `avalon-flat`, `obi-flat`, `wishbone-flat`, `passthrough` 等)、`@err_if_bad_addr`、`@err_if_bad_rw`、`@parity`。
+- **表头（Row 1–8）**：`@type`、`@module`（须同时为合法 SystemRDL 与 SystemVerilog 标识符）、`@regwidth` (`32`/`64`)、`@reset` (`arst_n` + `async_low`/`async_high`/`sync_low`/`sync_high`)、`@cpuif`（支持 `apb4-flat`, `apb4`, `apb3-flat`, `apb3`, `axi4-lite-flat`, `axi4-lite`, `avalon-flat`, `avalon`, `obi-flat`, `obi`, `wishbone-flat`, `wishbone`, `passthrough`）、`@err_if_bad_addr`、`@err_if_bad_rw`、`@parity`。
 - **主体 11 列（`A:K`）**：`Kind | Offset | RegName | FieldName | Bits | Access | Reset | Shadow | Enum | RDL_Props | Desc`。
 - **支持的 `Kind`**：`REG`、`EXT_REG`、`INTR(raw,en,...)`（别名 `INTR2`/`INTR3`/`INTR4`）、`MEM`、`REGFILE`/`REGFILE(external)`/`END_REGFILE`、`RSVD`/`RSVD(razwi)`/`RSVD(blackbox)`、`SIGNAL`、`ENUM`、`INCLUDE`、`PROP`、`BIND`。
 - **常用 `Access`**：`RW`、`RW_NA`、`WO`、`RO`、`RO_WE`、`RO_CONST`、`RW_HW`、`W1P`、`W1C`、`W0C`、`W1S`、`RW_HWCLR`、`RC`、`RC_WE`、`CNT_INC`、`CNT_RO`、`CNT_INC_RC`、`CNT_INC_W1C`、`CNT_UPDN`。
@@ -49,6 +52,7 @@ csr_gen doc soc_top.xlsx -o out/soc_top --targets html,summary,rdl -D EXTRA=1
 - **RTL 辅助产物**：
   - `rtl/<module>_hwif.rpt`：`peakrdl-regblock` 生成的 `hwif_in` / `hwif_out` 端口信号清单报告。
   - `<module>_integration_hints.txt`：当表内含 `INTR(..., stat, ...)` 时输出的逐字段 SV `assign` 连线模板。
+- **IP-XACT 后端兼容性说明**：`peakrdl-ipxact` 不支持在同一个 `addrmap` 内同时导出 `reg` 与 `mem`；当检测到混合节点时，`csr_gen` 会发出 `W_IPXACT_MEM_DROPPED` 告警（`--strict` 下可阻断）。如需在 IP-XACT 中保留独立存储器，建议将其拆分为独立 `addrmap` 或在 Map 层单独挂载。
 
 ### Map 表（`@type: map`）
 
@@ -97,7 +101,8 @@ csr_gen doc soc_top.xlsx -o out/soc_top --targets html,summary,rdl -D EXTRA=1
 | `E406_UNEVEN_ARRAY_STRIDE` | ERROR | 数组实例未写 `+=stride` 且 `WindowSize` 不能整除长度 |
 | `E501_PYSLANG_MISSING` | ERROR | 挂载 `.sv`/`.f` RAL 但未安装 `pyslang` |
 | `E502_IMPORT_FAILED` | ERROR | IP-XACT / `pyslang` RAL 解析失败或存在多个候选名 |
-| `W503_RAL_DYNAMIC_BRANCH` | WARN | RAL 中存在无法静态求值的动态分支或偏移表达式 |
+| `W503_RAL_DYNAMIC_BRANCH` | WARN | RAL 中存在无法静态求值的动态分支、未识别调用或权限降级 |
+| `W_IPXACT_MEM_DROPPED` | WARN | 同一 `addrmap` 混合 `reg` 与 `mem` 导致 IP-XACT 导出丢弃 `mem` 节点 |
 
 ## CLI 退出码
 
