@@ -66,7 +66,9 @@ def load_access_map(override_path: str | Path | None = None) -> AccessMapConfig:
     raw: dict[str, Any] = _normalize_keys(yaml.safe_load(data_text) or {})
     if override_path is not None:
         override_text = Path(override_path).read_text(encoding="utf-8")
-        override_raw = yaml.safe_load(override_text) or {}
+        override_raw = yaml.safe_load(override_text)
+        if override_raw is None:
+            override_raw = {}
         if not isinstance(override_raw, dict):
             raise ValueError(f"Invalid access_map YAML in {override_path}: root must be a mapping")
         raw = _merge_access_map(raw, _normalize_keys(override_raw))

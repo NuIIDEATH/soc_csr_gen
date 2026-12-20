@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import shutil
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -131,32 +133,13 @@ def run_block_gen(
         return 1, bag, []
 
     out = Path(out_dir)
-    rdl_dir = out / "rdl"
-    rdl_dir.mkdir(parents=True, exist_ok=True)
-    rdl_path = rdl_dir / f"{block.name}.rdl"
-
-    source_map = SourceMap()
-    emit_block_rdl(block, rdl_path, source_map=source_map)
-
-    if block.stat_assign_hints:
-        hints_path = out / f"{block.name}_integration_hints.txt"
-        hints_path.write_text("\n".join(block.stat_assign_hints) + "\n", encoding="utf-8")
-
-    # Always compile with RDLCompiler so `include relative to xlsx_path works
-    rdlc = make_compiler(bag, source_map)
-    src_dir = str(Path(xlsx_path).resolve().parent)
-    try:
-        rdlc.compile_file(str(rdl_path), incl_search_paths=[src_dir])
-        root = rdlc.elaborate(top_def_name=block.name)
-    except RDLCompileError:
-        return 2, bag, block.stat_assign_hints
-    except Exception as exc:
+    if out.exists() and not out.is_dir():
         bag.error(
-            "E_PEAKRDL",
-            block.loc,
-            f"PeakRDL 编译/Elaborate 异常: {exc}",
+            "E001_BAD_HEADER",
+            SourceLoc(file=str(out), row=1),
+            f"输出路径 '{out}' 已存在且不是目录。",
         )
-        return 2, bag, block.stat_assign_hints
+        return 3, bag, []
 
     eff_cpuif = (cpuif_override.strip() if cpuif_override is not None else block.cpuif).lower()
     if eff_cpuif not in CPUIF_MAP:
@@ -171,45 +154,97 @@ def run_block_gen(
     eff_bad_addr = block.err_if_bad_addr if err_if_bad_addr_override is None else err_if_bad_addr_override
     eff_bad_rw = block.err_if_bad_rw if err_if_bad_rw_override is None else err_if_bad_rw_override
 
-    try:
-        if "rtl" in target_set:
-            rtl_dir = out / "rtl"
-            rtl_dir.mkdir(parents=True, exist_ok=True)
-            exp = RegblockExporter()
-            exp.export(
-                root,
-                str(rtl_dir),
-                cpuif_cls=CPUIF_MAP[eff_cpuif],
-                err_if_bad_addr=eff_bad_addr,
-                err_if_bad_rw=eff_bad_rw,
-                retime_read_response=False,
-                generate_hwif_report=True,
-                module_name=block.name,
-            )
-        if "html" in target_set:
-            html_dir = out / "html"
-            html_dir.mkdir(parents=True, exist_ok=True)
-            HTMLExporter().export(root, str(html_dir))
-        if "cheader" in target_set:
-            ch_dir = out / "cheader"
-            ch_dir.mkdir(parents=True, exist_ok=True)
-            CHeaderExporter().export(root, str(ch_dir / f"{block.name}.h"))
-        if "uvm" in target_set:
-            uvm_dir = out / "uvm"
-            uvm_dir.mkdir(parents=True, exist_ok=True)
-            UVMExporter().export(root, str(uvm_dir / f"{block.name}_ral.sv"), reuse_class_definitions=True)
-        if "ipxact" in target_set:
-            ix_dir = out / "ipxact"
-            ix_dir.mkdir(parents=True, exist_ok=True)
-            IPXACTExporter().export(root, str(ix_dir / f"{block.name}.xml"))
-    except RDLCompileError:
-        return 2, bag, block.stat_assign_hints
-    except Exception as exc:
-        bag.error(
-            "E_PEAKRDL",
-            block.loc,
-            f"PeakRDL 后端导出异常: {exc}",
-        )
-        return 2, bag, block.stat_assign_hints
+    # Stage all artifacts in a temporary directory and commit atomically on success (H01 / M17)
+    with tempfile.TemporaryDirectory(prefix="csr_gen_stage_") as stage_td:
+        stage = Path(stage_td)
+        rdl_dir = stage / "rdl"
+        rdl_dir.mkdir(parents=True, exist_ok=True)
+        rdl_path = rdl_dir / f"{block.name}.rdl"
+
+        source_map = SourceMap()
+        emit_block_rdl(block, rdl_path, source_map=source_map)
+
+        rdlc = make_compiler(bag, source_map)
+        src_dir = str(Path(xlsx_path).resolve().parent)
+        try:
+            rdlc.compile_file(str(rdl_path), incl_search_paths=[src_dir])
+            root = rdlc.elaborate(top_def_name=block.name)
+        except RDLCompileError:
+            return 2, bag, block.stat_assign_hints
+        except Exception as exc:
+            bag.error("E_PEAKRDL", block.loc, f"PeakRDL 编译/Elaborate 异常: {exc}")
+            return 2, bag, block.stat_assign_hints
+
+        try:
+            if "rtl" in target_set:
+                rtl_dir = stage / "rtl"
+                rtl_dir.mkdir(parents=True, exist_ok=True)
+                exp = RegblockExporter()
+                exp.export(
+                    root,
+                    str(rtl_dir),
+                    cpuif_cls=CPUIF_MAP[eff_cpuif],
+                    err_if_bad_addr=eff_bad_addr,
+                    err_if_bad_rw=eff_bad_rw,
+                    retime_read_response=False,
+                    generate_hwif_report=True,
+                    module_name=block.name,
+                )
+            if "html" in target_set:
+                html_dir = stage / "html"
+                html_dir.mkdir(parents=True, exist_ok=True)
+                HTMLExporter().export(root, str(html_dir))
+            if "cheader" in target_set:
+                ch_dir = stage / "cheader"
+                ch_dir.mkdir(parents=True, exist_ok=True)
+                CHeaderExporter().export(root, str(ch_dir / f"{block.name}.h"))
+            if "uvm" in target_set:
+                uvm_dir = stage / "uvm"
+                uvm_dir.mkdir(parents=True, exist_ok=True)
+                UVMExporter().export(root, str(uvm_dir / f"{block.name}_ral.sv"), reuse_class_definitions=True)
+            if "ipxact" in target_set:
+                ix_dir = stage / "ipxact"
+                ix_dir.mkdir(parents=True, exist_ok=True)
+                IPXACTExporter().export(root, str(ix_dir / f"{block.name}.xml"))
+        except RDLCompileError:
+            return 2, bag, block.stat_assign_hints
+        except Exception as exc:
+            bag.error("E_PEAKRDL", block.loc, f"PeakRDL 后端导出异常: {exc}")
+            return 2, bag, block.stat_assign_hints
+
+        # Commit staged outputs to out_dir
+        try:
+            out.mkdir(parents=True, exist_ok=True)
+            for sub in ("rdl", "rtl", "html", "cheader", "uvm", "ipxact"):
+                if sub not in target_set:
+                    continue
+                src_sub = stage / sub
+                if not src_sub.exists():
+                    continue
+                dst_sub = out / sub
+                if sub == "html":
+                    if dst_sub.exists():
+                        shutil.rmtree(dst_sub)
+                    shutil.copytree(src_sub, dst_sub)
+                else:
+                    dst_sub.mkdir(parents=True, exist_ok=True)
+                    for item in src_sub.iterdir():
+                        dst_item = dst_sub / item.name
+                        if item.is_dir():
+                            if dst_item.exists():
+                                shutil.rmtree(dst_item)
+                            shutil.copytree(item, dst_item)
+                        else:
+                            shutil.copy2(item, dst_item)
+
+            hints_path = out / f"{block.name}_integration_hints.txt"
+            if block.stat_assign_hints:
+                hints_path.write_text("\n".join(block.stat_assign_hints) + "\n", encoding="utf-8")
+            elif hints_path.exists():
+                # Clean stale hints from a previous generation (M17)
+                hints_path.unlink()
+        except OSError as exc:
+            bag.error("E001_BAD_HEADER", SourceLoc(file=str(out), row=1), f"写入输出目录失败: {exc}")
+            return 3, bag, block.stat_assign_hints
 
     return 0, bag, block.stat_assign_hints

@@ -204,7 +204,7 @@ class DiagnosticBag:
 
 def format_src_marker(loc: SourceLoc, ctx: str | None = None) -> str:
     def _esc(s: str) -> str:
-        return s.replace("|", "%7C").replace("\r", " ").replace("\n", " ")
+        return s.replace("%", "%25").replace("|", "%7C").replace("\r", " ").replace("\n", " ")
 
     c = ctx if ctx is not None else (loc.context or "")
     parts = [
@@ -236,7 +236,7 @@ class SourceMap:
         markers: list[tuple[int, SourceLoc]] = []
 
         def _unesc(s: str) -> str:
-            return s.replace("%7C", "|")
+            return s.replace("%7C", "|").replace("%25", "%")
 
         for idx, line in enumerate(rdl_text.splitlines(), start=1):
             stripped = line.lstrip()

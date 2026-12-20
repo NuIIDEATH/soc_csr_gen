@@ -35,10 +35,6 @@ csr_gen = "csr_gen.cli:main"
 [tool.hatch.build.targets.wheel]
 packages = ["src/csr_gen"]
 
-[tool.hatch.build.targets.wheel.force-include]
-"src/csr_gen/data/access_map.yaml" = "csr_gen/data/access_map.yaml"
-"src/csr_gen/templates" = "csr_gen/templates"
-
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"

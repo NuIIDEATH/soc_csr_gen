@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import tempfile
 from pathlib import Path
 
 import openpyxl
@@ -106,16 +108,41 @@ def _apply_3tier_cf(
     return prio
 
 
+def _save_workbook_atomic(wb: openpyxl.Workbook, out: Path, *, overwrite: bool = False) -> Path:
+    if out.suffix.lower() != ".xlsx":
+        raise ValueError(f"输出文件必须以 .xlsx 结尾: {out}")
+    if out.exists():
+        if out.is_dir():
+            raise IsADirectoryError(f"输出路径是已存在的目录: {out}")
+        if not overwrite:
+            raise FileExistsError(f"目标文件已存在（如需覆盖请使用 --force）: {out}")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(out.parent), prefix=f".{out.stem}_", suffix=".xlsx.tmp")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        wb.save(tmp_path)
+        os.replace(tmp_path, out)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return out
+
+
 def generate_block_template(
     output_path: str | Path,
     *,
     with_examples: bool = False,
     cfg: AccessMapConfig | None = None,
     module_name: str | None = None,
+    overwrite: bool = False,
 ) -> Path:
     cfg = cfg or load_access_map()
     out = Path(output_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
+    if out.suffix.lower() != ".xlsx":
+        raise ValueError(f"输出文件必须以 .xlsx 结尾: {out}")
+    if out.exists() and not overwrite:
+        raise FileExistsError(f"目标文件已存在（如需覆盖请使用 --force）: {out}")
     stem = module_name or out.stem
 
     wb = openpyxl.Workbook()
@@ -185,7 +212,13 @@ def generate_block_template(
 
     # Data validations (header)
     def add_dv(sqref: str, formula1: str, err_style: str = "stop") -> None:
-        dv = DataValidation(type="list", formula1=formula1, allow_blank=True, errorStyle=err_style)
+        dv = DataValidation(
+            type="list",
+            formula1=formula1,
+            allow_blank=True,
+            errorStyle=err_style,
+            showErrorMessage=True,
+        )
         ws.add_data_validation(dv)
         dv.add(sqref)
 
@@ -216,12 +249,18 @@ def generate_block_template(
         "I": f'OR(LEFT($Z11,4)="INTR",$Z11="MEM",{rf_cond},$Z11="END_REGFILE",LEFT($Z11,4)="RSVD",$Z11="SIGNAL",$Z11="ENUM",$Z11="INCLUDE",$Z11="PROP",$Z11="BIND",LOWER(TRIM($D11))="rsvd",LOWER(TRIM($D11))="reserved",TRIM($D11)="-")',
         "J": 'OR($Z11="END_REGFILE",LEFT($Z11,4)="RSVD",$Z11="ENUM",$Z11="INCLUDE")',
     }
+    req_reset_acc = [
+        f'UPPER(TRIM($F11))="{k.upper()}"'
+        for k, spec in cfg.field_access.items()
+        if spec.reset_policy == "required"
+    ]
+    req_reset_expr = f'AND($D11<>"",$Z11="REG",OR({",".join(req_reset_acc)}))' if req_reset_acc else "FALSE"
     raw_reqs = {
         "C": 'AND($A11<>"",$Z11<>"END_REGFILE",$Z11<>"PROP",$Z11<>"BIND")',
         "D": 'AND($A11="",$C11="",$Z11<>"",OR($Z11="REG",$Z11="EXT_REG",LEFT($Z11,4)="INTR",$Z11="ENUM"))',
         "E": 'OR(AND($D11<>"",OR($Z11="REG",$Z11="EXT_REG",LEFT($Z11,4)="INTR")),LEFT($Z11,4)="RSVD")',
         "F": 'AND($D11<>"",LOWER(TRIM($D11))<>"rsvd",LOWER(TRIM($D11))<>"reserved",TRIM($D11)<>"-",OR($Z11="REG",$Z11="EXT_REG"))',
-        "G": 'AND($D11<>"",$Z11="ENUM")',
+        "G": f'OR(AND($D11<>"",$Z11="ENUM"),{req_reset_expr})',
         "J": 'OR($Z11="PROP",$Z11="BIND")',
     }
     masks = {k: f"AND({active_gate},{v})" for k, v in raw_masks.items()}
@@ -278,8 +317,7 @@ def generate_block_template(
                 if val != "":
                     ws.cell(r, c, val)
 
-    wb.save(out)
-    return out
+    return _save_workbook_atomic(wb, out, overwrite=overwrite)
 
 
 def generate_map_template(
@@ -287,9 +325,13 @@ def generate_map_template(
     *,
     with_examples: bool = False,
     module_name: str | None = None,
+    overwrite: bool = False,
 ) -> Path:
     out = Path(output_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
+    if out.suffix.lower() != ".xlsx":
+        raise ValueError(f"输出文件必须以 .xlsx 结尾: {out}")
+    if out.exists() and not overwrite:
+        raise FileExistsError(f"目标文件已存在（如需覆盖请使用 --force）: {out}")
     stem = module_name or out.stem
 
     wb = openpyxl.Workbook()
@@ -329,7 +371,13 @@ def generate_map_template(
     ws.freeze_panes = "A6"
 
     def add_dv(sqref: str, formula1: str, err_style: str = "stop") -> None:
-        dv = DataValidation(type="list", formula1=formula1, allow_blank=True, errorStyle=err_style)
+        dv = DataValidation(
+            type="list",
+            formula1=formula1,
+            allow_blank=True,
+            errorStyle=err_style,
+            showErrorMessage=True,
+        )
         ws.add_data_validation(dv)
         dv.add(sqref)
 
@@ -338,6 +386,7 @@ def generate_map_template(
     add_dv("E6:E505", '=IF(UPPER(TRIM($A6))="SUBMAP",DV_SRC_TYPE,DV_EMPTY)', "stop")
 
     prio = 1
+    prio = _apply_3tier_cf(ws, "A6:A505", None, 'COUNTA($B6:$H6)>0', "A6", prio)
     for col_l in ("E", "F", "G"):
         mask_f = 'OR(UPPER(TRIM($A6))="RSVD",UPPER(TRIM($A6))="MEM")'
         if col_l == "F":
@@ -367,5 +416,4 @@ def generate_map_template(
                 if val != "":
                     ws.cell(r, c, val)
 
-    wb.save(out)
-    return out
+    return _save_workbook_atomic(wb, out, overwrite=overwrite)

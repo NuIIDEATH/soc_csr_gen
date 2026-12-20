@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from typing import Any
 
 import click
 
@@ -39,7 +40,44 @@ def _parse_bool_opt(val: str | None) -> bool | None:
     raise click.BadParameter("必须是 true 或 false")
 
 
-@click.group()
+def _detect_json_flag(args: list[str]) -> bool:
+    for idx, a in enumerate(args):
+        if a == "--diag-format" and idx + 1 < len(args) and args[idx + 1].lower() == "json":
+            return True
+        if a.lower() == "--diag-format=json":
+            return True
+    return False
+
+
+class _CSRGenGroup(click.Group):
+    """Unified CLI error handler: parameter/usage errors exit with code 3 and honor --diag-format json."""
+
+    def main(self, args: list[str] | None = None, standalone_mode: bool = True, **extra: Any) -> Any:
+        raw_args = list(args) if args is not None else sys.argv[1:]
+        want_json = _detect_json_flag(raw_args)
+        try:
+            return super().main(args=raw_args, standalone_mode=False, **extra)
+        except click.ClickException as exc:
+            if want_json:
+                bag = DiagnosticBag()
+                bag.error("E001_BAD_HEADER", SourceLoc(file="<cli>", row=1), exc.format_message())
+                click.echo(bag.format_json(), err=False)
+            else:
+                exc.show()
+            if standalone_mode:
+                sys.exit(3)
+            return 3
+        except click.exceptions.Exit as exc:
+            if standalone_mode:
+                sys.exit(exc.exit_code)
+            return exc.exit_code
+        except SystemExit as exc:
+            if standalone_mode:
+                raise
+            return exc.code
+
+
+@click.group(cls=_CSRGenGroup)
 def main() -> None:
     """csr_gen: Excel -> SystemRDL 2.0 -> PeakRDL 自动化 CSR 工具。"""
 
@@ -48,13 +86,24 @@ def main() -> None:
 @click.argument("output", type=click.Path(path_type=Path))
 @click.option("--type", "sheet_type", type=click.Choice(["block", "map"]), required=True, help="模板类型: block 或 map")
 @click.option("--with-examples", is_flag=True, help="预填示例行数据")
-def cmd_init(output: Path, sheet_type: str, with_examples: bool) -> None:
+@click.option("--force", is_flag=True, help="允许覆盖已存在的目标文件")
+@click.option("--diag-format", type=click.Choice(["text", "json"]), default="text", help="诊断输出格式")
+def cmd_init(output: Path, sheet_type: str, with_examples: bool, force: bool, diag_format: str) -> None:
     """生成带下拉联动、自动屏蔽与默认值预填的标准 Excel 模板。"""
-    if sheet_type == "block":
-        path = generate_block_template(output, with_examples=with_examples)
+    try:
+        if sheet_type == "block":
+            path = generate_block_template(output, with_examples=with_examples, overwrite=force)
+        else:
+            path = generate_map_template(output, with_examples=with_examples, overwrite=force)
+    except (FileExistsError, ValueError, OSError) as exc:
+        bag = DiagnosticBag()
+        bag.error("E001_BAD_HEADER", SourceLoc(file=str(output), row=1), str(exc))
+        _emit_diags(bag, diag_format)
+        sys.exit(3)
+    if diag_format == "json":
+        _emit_diags(DiagnosticBag(), "json")
     else:
-        path = generate_map_template(output, with_examples=with_examples)
-    click.echo(f"已生成 {sheet_type} 模板: {path}")
+        click.echo(f"已生成 {sheet_type} 模板: {path}")
 
 
 @main.command("lint")

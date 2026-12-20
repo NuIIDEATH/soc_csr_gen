@@ -90,7 +90,7 @@ def load_sheet(xlsx_path: str | Path, bag: DiagnosticBag) -> SheetData | None:
         try:
             wb_val = openpyxl.load_workbook(path, data_only=True)
             wb_frm = openpyxl.load_workbook(path, data_only=False)
-        except (OSError, BadZipFile, InvalidFileException) as exc:
+        except (OSError, BadZipFile, InvalidFileException, KeyError, ValueError) as exc:
             bag.error(
                 "E001_BAD_HEADER",
                 SourceLoc(file=file_str, row=1),
@@ -218,6 +218,15 @@ def load_sheet(xlsx_path: str | Path, bag: DiagnosticBag) -> SheetData | None:
             if not hdr:
                 break
             col_l = get_column_letter(c)
+            if idx >= len(canonical):
+                bag.warn(
+                    "W001_UNKNOWN_COL",
+                    SourceLoc(file=file_str, sheet=sheet_name, row=header_row, col=col_l, col_name=hdr),
+                    f"表头第 {idx + 1} 列 '{hdr}' 超出标准 {len(canonical)} 列范围，该列数据将被忽略。",
+                    raw_value=hdr,
+                    hint=f"请删除标准表头 ({', '.join(canonical)}) 之后的多余列。",
+                )
+                continue
             data.col_names[col_l] = hdr
             active_cols.append((c, col_l))
             if hdr.lower() not in canonical_lower:
@@ -229,14 +238,6 @@ def load_sheet(xlsx_path: str | Path, bag: DiagnosticBag) -> SheetData | None:
                     f"表头存在未识别列名 '{hdr}'。",
                     raw_value=hdr,
                     hint=hint,
-                )
-            elif idx >= len(canonical):
-                bag.warn(
-                    "W001_UNKNOWN_COL",
-                    SourceLoc(file=file_str, sheet=sheet_name, row=header_row, col=col_l, col_name=hdr),
-                    f"表头第 {idx + 1} 列 '{hdr}' 超出标准 {len(canonical)} 列范围，该列数据将被忽略。",
-                    raw_value=hdr,
-                    hint=f"请删除标准表头 ({', '.join(canonical)}) 之后的多余列。",
                 )
             elif hdr.lower() != canonical[idx].lower():
                 bag.error(
