@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import csv
 import itertools
+import json
 import math
-import re
+import shutil
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -14,7 +15,10 @@ from peakrdl_html import HTMLExporter
 from peakrdl_ipxact import IPXACTExporter
 from peakrdl_uvm import UVMExporter
 from systemrdl import RDLCompileError
+from systemrdl.component import Addrmap
 from systemrdl.node import AddrmapNode
+from systemrdl.node import MemNode as RdlMemNode
+from systemrdl.node import RegNode as RdlRegNode
 
 from .config import AccessMapConfig, load_access_map
 from .diagnostics import DiagnosticBag, SourceLoc, SourceMap, format_src_marker
@@ -24,11 +28,9 @@ from .loader import load_sheet
 from .map_parser import parse_map_sheet
 from .models import MapEntry, MapIR
 from .runner import build_block_ir_from_sheet, make_compiler
+from .syntax import is_valid_ident
 
 VALID_MAP_TARGETS = frozenset({"html", "summary", "rdl", "cheader", "uvm", "ipxact"})
-
-_COMMENT_RE = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
-_ADDRMAP_RE = re.compile(r"\baddrmap\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:#\s*\([^)]*\))?\s*\{", re.DOTALL)
 
 _SUMMARY_CSV_COLUMNS: list[tuple[str, str]] = [
     ("Hierarchy", "hierarchy"),
@@ -54,7 +56,7 @@ def _escape_md_code(text: str) -> str:
 
 @dataclass
 class _PreparedSubmap:
-    key: tuple[str, str | None]
+    key: tuple[str, str, str | None]
     source_type: str  # XLSX_BLOCK | XLSX_MAP | RDL | IPXACT | RAL
     source_path: Path
     top_name: str
@@ -62,6 +64,7 @@ class _PreparedSubmap:
     cleaned_xml_path: Path | None = None
     map_ctx: _MapContext | None = None
     import_chain: list[SourceLoc] = field(default_factory=list)
+    declared_size: int = 0
 
 
 @dataclass
@@ -75,9 +78,51 @@ class _MapContext:
     sub_contexts: dict[str, _MapContext] = field(default_factory=dict)  # inst_name -> child _MapContext
 
 
-def _find_addrmaps(rdl_text: str) -> list[str]:
-    cleaned = _COMMENT_RE.sub("", rdl_text)
-    return _ADDRMAP_RE.findall(cleaned)
+def _safe_rdl_path(rdl_dir: Path, module_name: str) -> Path | None:
+    ok, _ = is_valid_ident(module_name)
+    if not ok:
+        return None
+    cand = (rdl_dir / f"{module_name}.rdl").resolve()
+    try:
+        if not cand.is_relative_to(rdl_dir.resolve()):
+            return None
+    except ValueError:
+        return None
+    return cand
+
+
+def _discover_rdl_addrmaps(
+    src_path: Path,
+    bag: DiagnosticBag,
+    loc: SourceLoc,
+    import_chain: list[SourceLoc],
+) -> list[str] | None:
+    """Discover top-level addrmap definitions using RDLCompiler (ignores strings/comments and follows includes)."""
+    tmp_bag = DiagnosticBag()
+    tmp_sm = SourceMap()
+    tmp_rdlc = make_compiler(tmp_bag, tmp_sm)
+    try:
+        tmp_rdlc.compile_file(str(src_path), incl_search_paths=[str(src_path.parent)])
+    except RDLCompileError:
+        if tmp_bag.items:
+            bag.extend_with_chain(tmp_bag, import_chain)
+        else:
+            bag.error(
+                "E502_IMPORT_FAILED",
+                loc,
+                f"RDL 文件 '{src_path.name}' 编译失败，无法解析顶层 addrmap。",
+                import_chain=import_chain,
+            )
+        return None
+    except Exception as exc:
+        bag.error(
+            "E502_IMPORT_FAILED",
+            loc,
+            f"RDL 文件 '{src_path.name}' 编译异常: {exc}",
+            import_chain=import_chain,
+        )
+        return None
+    return [name for name, comp in tmp_rdlc.root.comp_defs.items() if isinstance(comp, Addrmap)]
 
 
 def _fmt_inst_decl(entry: MapEntry) -> str:
@@ -125,7 +170,7 @@ def _build_map_tree(
     defines: list[str],
     import_chain: list[SourceLoc],
     active_stack: list[Path],
-    prepared_cache: dict[tuple[str, str | None], _PreparedSubmap],
+    prepared_cache: dict[tuple[str, str, str | None], _PreparedSubmap],
     compile_order: list[_PreparedSubmap],
     module_owners: dict[str, tuple[Path, SourceLoc]],
     env_missing_pyslang: list[bool],
@@ -149,12 +194,15 @@ def _build_map_tree(
         bag.extend_with_chain(local_bag, import_chain)
         return None
     map_ir = parse_map_sheet(sheet, local_bag)
+    has_local_err = local_bag.has_errors()
     if local_bag.items:
         bag.extend_with_chain(local_bag, import_chain)
     if map_ir is None:
         return None
 
-    _register_module_owner(map_ir.name, resolved_map, map_ir.loc, module_owners, bag, import_chain)
+    owner_ok = False
+    if not has_local_err:
+        owner_ok = _register_module_owner(map_ir.name, resolved_map, map_ir.loc, module_owners, bag, import_chain)
 
     ctx = _MapContext(map_ir=map_ir, map_path=resolved_map, import_chain=list(import_chain))
     active_stack.append(resolved_map)
@@ -190,7 +238,7 @@ def _build_map_tree(
                     context=entry.inst_name,
                 )
             ]
-            cache_key = (str(src_candidate), entry.top_name)
+            cache_key = (str(src_candidate), entry.source_type, entry.top_name)
 
             if cache_key in prepared_cache:
                 cached = prepared_cache[cache_key]
@@ -264,8 +312,19 @@ def _build_map_tree(
                         continue
                     if not _register_module_owner(block.name, src_candidate, block.loc, module_owners, bag, child_chain):
                         continue
-                    out_rdl = rdl_dir / f"{block.name}.rdl"
+                    out_rdl = _safe_rdl_path(rdl_dir, block.name)
+                    if out_rdl is None:
+                        continue
                     emit_block_rdl(block, out_rdl, source_map=source_map, import_chain=child_chain)
+                    declared_block_size = max(
+                        (
+                            (ch.computed_offset or 0) + (ch.computed_size or 0)
+                            for ch in block.children
+                            if getattr(ch, "computed_offset", None) is not None
+                            and getattr(ch, "computed_size", None) is not None
+                        ),
+                        default=0,
+                    )
                     prep = _PreparedSubmap(
                         key=cache_key,
                         source_type="XLSX_BLOCK",
@@ -273,6 +332,7 @@ def _build_map_tree(
                         top_name=block.name,
                         rdl_path=out_rdl,
                         import_chain=child_chain,
+                        declared_size=declared_block_size,
                     )
                     prepared_cache[cache_key] = prep
                     compile_order.append(prep)
@@ -285,8 +345,24 @@ def _build_map_tree(
                         import_chain=child_chain,
                     )
             elif st == "RDL":
-                rdl_text = src_candidate.read_text(encoding="utf-8")
-                addrmaps = _find_addrmaps(rdl_text)
+                try:
+                    rdl_text = src_candidate.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError) as exc:
+                    bag.error(
+                        "E502_IMPORT_FAILED",
+                        entry.cell_locs.get("source_path", entry.loc),
+                        f"读取 RDL 文件 '{src_candidate.name}' 失败: {exc}",
+                        import_chain=child_chain,
+                    )
+                    continue
+                addrmaps = _discover_rdl_addrmaps(
+                    src_candidate,
+                    bag,
+                    entry.cell_locs.get("source_path", entry.loc),
+                    child_chain,
+                )
+                if addrmaps is None:
+                    continue
                 if entry.top_name:
                     if entry.top_name not in addrmaps:
                         bag.error(
@@ -421,6 +497,13 @@ def _build_map_tree(
                 }
             )
 
+    # H01: Do NOT emit this map's .rdl when local errors exist or module name is invalid/colliding
+    if has_local_err or not owner_ok:
+        return ctx
+    map_rdl_path = _safe_rdl_path(rdl_dir, map_ir.name)
+    if map_rdl_path is None:
+        return ctx
+
     env = _get_jinja_env()
     tmpl = env.get_template("map.rdl.j2")
     rendered = tmpl.render(
@@ -429,7 +512,6 @@ def _build_map_tree(
         esc=escape_rdl_str,
         src_marker=format_src_marker,
     )
-    map_rdl_path = rdl_dir / f"{map_ir.name}.rdl"
     map_rdl_path.write_text(rendered, encoding="utf-8")
     source_map.register_file(map_rdl_path, rendered, import_chain=import_chain)
     ctx.rdl_path = map_rdl_path
@@ -470,17 +552,21 @@ def _precheck_leaf_budgets_recursive(
     rdlc: Any,
     bag: DiagnosticBag,
     leaf_size_cache: dict[str, int],
-    map_span_cache: dict[int, int] | None = None,
-) -> tuple[bool, int]:
+    leaf_declared_sizes: dict[str, int] | None = None,
+    map_span_cache: dict[int, tuple[int, int]] | None = None,
+) -> tuple[bool, int, int]:
     """Unconditionally check all leaf & child-Map budgets bottom-up before top elaborate.
-    Returns (ok, actual_span_bytes). Never calls rdlc.elaborate on child Map nodes.
+    Returns (ok, actual_span_bytes, declared_span_bytes). Never calls rdlc.elaborate on child Map nodes.
     """
     if map_span_cache is None:
         map_span_cache = {}
     if id(ctx) in map_span_cache:
-        return True, map_span_cache[id(ctx)]
+        act_s, dec_s = map_span_cache[id(ctx)]
+        return True, act_s, dec_s
 
+    decl_map = leaf_declared_sizes or {}
     actual_span = 0
+    declared_span = 0
     for entry in ctx.map_ir.entries:
         n_elems = math.prod(entry.array_dims) if entry.array_dims else 1
         base = entry.base_addr or 0
@@ -488,9 +574,12 @@ def _precheck_leaf_budgets_recursive(
         if entry.kind == "SUBMAP":
             sub_ctx = ctx.sub_contexts.get(entry.inst_name)
             if sub_ctx is not None:
-                ok, actual_single = _precheck_leaf_budgets_recursive(sub_ctx, rdlc, bag, leaf_size_cache, map_span_cache)
+                ok, actual_single, child_declared = _precheck_leaf_budgets_recursive(
+                    sub_ctx, rdlc, bag, leaf_size_cache, decl_map, map_span_cache
+                )
                 if not ok:
-                    return False, 0
+                    return False, 0, 0
+                required_single = max(actual_single, child_declared)
             else:
                 tname = ctx.entry_types.get(entry.inst_name)
                 if not tname:
@@ -504,17 +593,18 @@ def _precheck_leaf_budgets_recursive(
                         if not any(d.level == "ERROR" for d in bag.items[mark:]):
                             del bag.items[mark:]
                     except RDLCompileError:
-                        return False, 0
+                        return False, 0, 0
                 actual_single = leaf_size_cache[tname]
+                required_single = max(actual_single, decl_map.get(tname, 0))
 
             if entry.array_dims and entry.stride is not None:
                 actual_total = n_elems * entry.stride
-                if actual_single > entry.stride:
+                if required_single > entry.stride:
                     bag.error(
                         "E403_WINDOW_OVERFLOW",
                         entry.cell_locs.get("window_size", entry.loc),
-                        f"数组 '{entry.inst_name}' 单实例实际大小 (0x{actual_single:X}) 大于 stride (0x{entry.stride:X})。",
-                        hint=f"请将 stride 增大至 >= 0x{actual_single:X}。",
+                        f"数组 '{entry.inst_name}' 单实例所需跨度 (0x{required_single:X}) 大于 stride (0x{entry.stride:X})。",
+                        hint=f"请将 stride 增大至 >= 0x{required_single:X}。",
                         import_chain=ctx.import_chain,
                     )
                 elif actual_total > entry.window_size:
@@ -528,16 +618,18 @@ def _precheck_leaf_budgets_recursive(
                     )
             else:
                 actual_total = n_elems * actual_single
-                if actual_total > entry.window_size:
+                required_total = n_elems * required_single
+                if required_total > entry.window_size:
                     bag.error(
                         "E403_WINDOW_OVERFLOW",
                         entry.cell_locs.get("window_size", entry.loc),
-                        f"子模块 '{entry.inst_name}' 实际大小 (0x{actual_total:X}) 超出 WindowSize (0x{entry.window_size:X})。",
+                        f"子模块 '{entry.inst_name}' 所需跨度 (0x{required_total:X}，实际节点 0x{actual_total:X}) 超出 WindowSize (0x{entry.window_size:X})。",
                         raw_value=f"0x{entry.window_size:X}",
-                        hint=f"请将 WindowSize 增大至 >= 0x{actual_total:X}。",
+                        hint=f"请将 WindowSize 增大至 >= 0x{required_total:X}。",
                         import_chain=ctx.import_chain,
                     )
             actual_span = max(actual_span, base + actual_total)
+            declared_span = max(declared_span, base + entry.window_size)
         else:
             # MEM / RSVD
             if entry.array_dims and entry.stride is not None:
@@ -554,9 +646,10 @@ def _precheck_leaf_budgets_recursive(
                 actual_span = max(actual_span, base + total_span)
             else:
                 actual_span = max(actual_span, base + entry.window_size)
+            declared_span = max(declared_span, base + entry.window_size)
 
-    map_span_cache[id(ctx)] = actual_span
-    return True, actual_span
+    map_span_cache[id(ctx)] = (actual_span, declared_span)
+    return True, actual_span, declared_span
 
 
 def _check_map_budgets_and_overlaps(
@@ -622,8 +715,10 @@ def _check_map_budgets_and_overlaps(
                 break
         placed.append((start, end, entry.inst_name, entry.loc))
 
-        util = f"{(actual_total / entry.window_size * 100):.1f}%" if entry.window_size > 0 else "N/A"
-        hier = f"{prefix}{entry.inst_name}" if not entry.array_dims else f"{prefix}{entry.inst_name}[{n_elems}]"
+        effective_size = n_elems * child_node.size if entry.array_dims else actual_total
+        util = f"{(effective_size / entry.window_size * 100):.1f}%" if entry.window_size > 0 else "N/A"
+        dims_str = "".join(f"[{d}]" for d in entry.array_dims)
+        hier = f"{prefix}{entry.inst_name}{dims_str}"
         src_str = str(entry.source_path) if entry.source_path else "-"
         summary_rows.append(
             {
@@ -632,7 +727,7 @@ def _check_map_budgets_and_overlaps(
                 "type": ctx.entry_types.get(entry.inst_name, entry.kind),
                 "start_addr": f"0x{start:08X}",
                 "end_addr": f"0x{end - 1:08X}",
-                "actual_size": f"0x{actual_total:X}",
+                "actual_size": f"0x{effective_size:X}",
                 "window_size": f"0x{entry.window_size:X}",
                 "utilization": util,
                 "source": src_str,
@@ -672,19 +767,19 @@ def _run_map_core(
     defines: list[str] | None,
     access_map_path: str | Path | None,
     cache_dir: Path,
-) -> tuple[int, DiagnosticBag, _MapContext | None, Any, list[dict[str, str]]]:
+) -> tuple[int, DiagnosticBag, _MapContext | None, Any, list[dict[str, str]], list[_PreparedSubmap]]:
     bag = DiagnosticBag()
     try:
         cfg = load_access_map(access_map_path)
     except Exception as exc:
         bag.error("E001_BAD_HEADER", SourceLoc(file=str(access_map_path), row=1), f"加载 access_map 失败: {exc}")
-        return 3, bag, None, None, []
+        return 3, bag, None, None, [], []
 
     rdl_dir = work_dir / "rdl"
     rdl_dir.mkdir(parents=True, exist_ok=True)
 
     source_map = SourceMap()
-    prepared_cache: dict[tuple[str, str | None], _PreparedSubmap] = {}
+    prepared_cache: dict[tuple[str, str, str | None], _PreparedSubmap] = {}
     compile_order: list[_PreparedSubmap] = []
     module_owners: dict[str, tuple[Path, SourceLoc]] = {}
     env_missing_pyslang: list[bool] = []
@@ -705,17 +800,24 @@ def _run_map_core(
         env_missing_pyslang=env_missing_pyslang,
     )
     if env_missing_pyslang:
-        return 3, bag, None, None, []
-    if root_ctx is None or bag.has_errors():
-        return 1, bag, None, None, []
+        return 3, bag, None, None, [], compile_order
 
-    # Recursive Map-level window overlap pre-check
-    _precheck_map_overlaps_recursive(root_ctx, bag)
+    # M23: Always run structural overlap pre-check even if some SUBMAP files were missing (E405)
+    has_build_errors = bag.has_errors()
+    if root_ctx is not None:
+        _precheck_map_overlaps_recursive(root_ctx, bag)
 
-    # Compile bottom-up into PeakRDL (deduplicate physical rdl_path)
+    if root_ctx is None or has_build_errors:
+        return 1, bag, None, None, [], compile_order
+
+    # Compile bottom-up into PeakRDL (deduplicate physical rdl_path and RAL top_name)
     rdlc = make_compiler(bag, source_map)
     compiled_rdl_paths: set[Path] = set()
+    compiled_ral_types: set[tuple[Path, str]] = set()
+    leaf_declared_sizes: dict[str, int] = {}
     for prep in compile_order:
+        if prep.declared_size > 0:
+            leaf_declared_sizes[prep.top_name] = max(leaf_declared_sizes.get(prep.top_name, 0), prep.declared_size)
         if prep.source_type == "IPXACT" and prep.cleaned_xml_path is not None:
             ok = import_ipxact_into_compiler(
                 rdlc,
@@ -726,45 +828,67 @@ def _run_map_core(
                 bag=bag,
             )
             if not ok:
-                return 2, bag, None, None, []
+                return 2, bag, None, None, [], compile_order
         elif prep.rdl_path is not None:
             rp = prep.rdl_path.resolve()
+            if prep.source_type == "RAL":
+                ral_id = (prep.source_path.resolve(), prep.top_name)
+                if ral_id in compiled_ral_types:
+                    continue
+                compiled_ral_types.add(ral_id)
             if rp in compiled_rdl_paths:
                 continue
             compiled_rdl_paths.add(rp)
             try:
                 rdlc.compile_file(str(prep.rdl_path), incl_search_paths=[str(prep.source_path.parent)])
             except RDLCompileError:
-                return 2, bag, None, None, []
+                return 2, bag, None, None, [], compile_order
 
     if root_ctx.rdl_path is None:
-        return 1, bag, None, None, []
+        return 1, bag, None, None, [], compile_order
 
-    # Unconditionally pre-check ALL leaf & child-Map budgets across the entire tree
+    # Unconditionally pre-check ALL leaf & child-Map budgets across the entire tree (H03)
     leaf_size_cache: dict[str, int] = {}
-    ok_pre, _ = _precheck_leaf_budgets_recursive(root_ctx, rdlc, bag, leaf_size_cache)
+    ok_pre, _, _ = _precheck_leaf_budgets_recursive(
+        root_ctx, rdlc, bag, leaf_size_cache, leaf_declared_sizes=leaf_declared_sizes
+    )
     if not ok_pre:
-        return 2, bag, None, None, []
+        return 2, bag, None, None, [], compile_order
 
     if bag.has_errors():
-        return 1, bag, None, None, []
+        return 1, bag, None, None, [], compile_order
 
     try:
         rdlc.compile_file(str(root_ctx.rdl_path), incl_search_paths=[str(root_ctx.map_path.parent)])
         root = rdlc.elaborate(top_def_name=root_ctx.map_ir.name)
     except RDLCompileError:
-        return 2, bag, None, None, []
+        return 2, bag, None, None, [], compile_order
     except Exception as exc:
         bag.error("E_PEAKRDL", root_ctx.map_ir.loc, f"Map 顶层 Elaborate 异常: {exc}")
-        return 2, bag, None, None, []
+        return 2, bag, None, None, [], compile_order
 
     summary_rows: list[dict[str, str]] = []
     _check_map_budgets_and_overlaps(root_ctx, root.top, bag, summary_rows)
     if bag.has_errors():
         exit_c = 2 if any(d.code == "E_PEAKRDL" for d in bag.errors) else 1
-        return exit_c, bag, root_ctx, root, summary_rows
+        return exit_c, bag, root_ctx, root, summary_rows, compile_order
 
-    return 0, bag, root_ctx, root, summary_rows
+    return 0, bag, root_ctx, root, summary_rows, compile_order
+
+
+def _check_ipxact_mixed_mem_reg(node: AddrmapNode, bag: DiagnosticBag, loc: SourceLoc) -> None:
+    mems = [c.inst_name for c in node.children() if isinstance(c, RdlMemNode)]
+    regs = [c.inst_name for c in node.children() if isinstance(c, RdlRegNode)]
+    if mems and regs:
+        bag.warn(
+            "W_IPXACT_MEM_DROPPED",
+            loc,
+            f"PeakRDL IP-XACT 导出限制: addrmap '{node.get_path()}' 同时包含 reg 与 mem，存储器节点 ({', '.join(mems)}) 将不会出现在 IP-XACT XML 中。",
+            hint="如需在 IP-XACT 中保留独立存储器，请将其拆分为独立 addrmap。",
+        )
+    for ch in node.children():
+        if isinstance(ch, AddrmapNode):
+            _check_ipxact_mixed_mem_reg(ch, bag, loc)
 
 
 def run_map_lint(
@@ -776,7 +900,7 @@ def run_map_lint(
     """Run full recursive Map lint (cycle, missing source, budget, overlap, child blocks)."""
     with tempfile.TemporaryDirectory(prefix="csr_gen_lint_") as td:
         work = Path(td)
-        code, bag, _, _, _ = _run_map_core(
+        code, bag, _, _, _, _ = _run_map_core(
             map_path,
             work,
             defines=defines,
@@ -795,7 +919,7 @@ def run_map_doc(
     access_map_path: str | Path | None = None,
     cache_dir: str | Path | None = None,
 ) -> tuple[int, DiagnosticBag]:
-    """Run full recursive Map pipeline. Returns (exit_code, bag)."""
+    """Run full recursive Map pipeline with staged output commit. Returns (exit_code, bag)."""
     target_set = {t.strip().lower() for t in targets if t.strip()}
     if not target_set:
         bag = DiagnosticBag()
@@ -818,53 +942,117 @@ def run_map_doc(
         return 3, bag
 
     out = Path(out_dir)
-    eff_cache = Path(cache_dir) if cache_dir is not None else (out / ".cache")
-    code, bag, root_ctx, root, summary_rows = _run_map_core(
-        map_path,
-        out,
-        defines=defines,
-        access_map_path=access_map_path,
-        cache_dir=eff_cache,
-    )
-    if code != 0 or root_ctx is None or root is None:
-        return code, bag
+    if out.exists() and not out.is_dir():
+        bag = DiagnosticBag()
+        bag.error(
+            "E001_BAD_HEADER",
+            SourceLoc(file=str(out), row=1),
+            f"输出目录路径已存在且不是目录: {out}",
+        )
+        return 3, bag
 
-    try:
-        if "html" in target_set:
-            html_dir = out / "html"
-            html_dir.mkdir(parents=True, exist_ok=True)
-            HTMLExporter().export(root, str(html_dir))
-        if "summary" in target_set:
-            env = _get_jinja_env()
-            md_text = env.get_template("addr_summary.md.j2").render(
-                module_name=root_ctx.map_ir.name,
-                rows=summary_rows,
-                esc_md=_escape_md_cell,
-                esc_md_code=_escape_md_code,
-            )
-            (out / f"{root_ctx.map_ir.name}_addr_map.md").write_text(md_text, encoding="utf-8")
-            csv_path = out / f"{root_ctx.map_ir.name}_addr_map.csv"
-            with csv_path.open("w", newline="", encoding="utf-8") as fh:
-                writer = csv.writer(fh)
-                writer.writerow([hdr for hdr, _ in _SUMMARY_CSV_COLUMNS])
-                for r in summary_rows:
-                    writer.writerow([r[key] for _, key in _SUMMARY_CSV_COLUMNS])
-        if "cheader" in target_set:
-            ch_dir = out / "cheader"
-            ch_dir.mkdir(parents=True, exist_ok=True)
-            CHeaderExporter().export(root, str(ch_dir / f"{root_ctx.map_ir.name}.h"))
-        if "uvm" in target_set:
-            uvm_dir = out / "uvm"
-            uvm_dir.mkdir(parents=True, exist_ok=True)
-            UVMExporter().export(root, str(uvm_dir / f"{root_ctx.map_ir.name}_ral.sv"), reuse_class_definitions=True)
-        if "ipxact" in target_set:
-            ix_dir = out / "ipxact"
-            ix_dir.mkdir(parents=True, exist_ok=True)
-            IPXACTExporter().export(root, str(ix_dir / f"{root_ctx.map_ir.name}.xml"))
-    except RDLCompileError:
-        return 2, bag
-    except Exception as exc:
-        bag.error("E_PEAKRDL", root_ctx.map_ir.loc, f"Map 导出异常: {exc}")
-        return 2, bag
+    eff_cache = Path(cache_dir) if cache_dir is not None else (out / ".cache")
+
+    with tempfile.TemporaryDirectory(prefix="csr_gen_map_stage_") as td:
+        stage = Path(td)
+        code, bag, root_ctx, root, summary_rows, compile_order = _run_map_core(
+            map_path,
+            stage,
+            defines=defines,
+            access_map_path=access_map_path,
+            cache_dir=eff_cache,
+        )
+        if code != 0 or root_ctx is None or root is None:
+            return code, bag
+
+        try:
+            if "html" in target_set:
+                html_dir = stage / "html"
+                html_dir.mkdir(parents=True, exist_ok=True)
+                HTMLExporter().export(root, str(html_dir))
+            if "summary" in target_set:
+                env = _get_jinja_env()
+                md_text = env.get_template("addr_summary.md.j2").render(
+                    module_name=root_ctx.map_ir.name,
+                    rows=summary_rows,
+                    esc_md=_escape_md_cell,
+                    esc_md_code=_escape_md_code,
+                )
+                (stage / f"{root_ctx.map_ir.name}_addr_map.md").write_text(md_text, encoding="utf-8")
+                csv_path = stage / f"{root_ctx.map_ir.name}_addr_map.csv"
+                with csv_path.open("w", newline="", encoding="utf-8") as fh:
+                    writer = csv.writer(fh)
+                    writer.writerow([hdr for hdr, _ in _SUMMARY_CSV_COLUMNS])
+                    for r in summary_rows:
+                        writer.writerow([r[key] for _, key in _SUMMARY_CSV_COLUMNS])
+            if "cheader" in target_set:
+                ch_dir = stage / "cheader"
+                ch_dir.mkdir(parents=True, exist_ok=True)
+                CHeaderExporter().export(root, str(ch_dir / f"{root_ctx.map_ir.name}.h"))
+            if "uvm" in target_set:
+                uvm_dir = stage / "uvm"
+                uvm_dir.mkdir(parents=True, exist_ok=True)
+                UVMExporter().export(root, str(uvm_dir / f"{root_ctx.map_ir.name}_ral.sv"), reuse_class_definitions=True)
+            if "ipxact" in target_set:
+                _check_ipxact_mixed_mem_reg(root.top, bag, root_ctx.map_ir.loc)
+                ix_dir = stage / "ipxact"
+                ix_dir.mkdir(parents=True, exist_ok=True)
+                IPXACTExporter().export(root, str(ix_dir / f"{root_ctx.map_ir.name}.xml"))
+            if "rdl" in target_set:
+                # M18: Copy external RDL/RAL sources and write manifest.json into staged rdl/
+                stage_rdl = stage / "rdl"
+                manifest_entries: list[dict[str, Any]] = []
+                for prep in compile_order:
+                    entry_info: dict[str, Any] = {
+                        "source_type": prep.source_type,
+                        "top_name": prep.top_name,
+                        "source": str(prep.source_path),
+                    }
+                    if prep.rdl_path is not None and prep.rdl_path.exists():
+                        if not prep.rdl_path.resolve().is_relative_to(stage_rdl.resolve()):
+                            dst_name = f"{prep.top_name}.rdl"
+                            dst_p = stage_rdl / dst_name
+                            if not dst_p.exists():
+                                shutil.copy2(prep.rdl_path, dst_p)
+                            entry_info["rdl_file"] = dst_name
+                        else:
+                            entry_info["rdl_file"] = prep.rdl_path.name
+                    elif prep.cleaned_xml_path is not None and prep.cleaned_xml_path.exists():
+                        dst_name = prep.cleaned_xml_path.name
+                        shutil.copy2(prep.cleaned_xml_path, stage_rdl / dst_name)
+                        entry_info["ipxact_file"] = dst_name
+                    manifest_entries.append(entry_info)
+                manifest_entries.append(
+                    {
+                        "source_type": "TOP_MAP",
+                        "top_name": root_ctx.map_ir.name,
+                        "source": str(root_ctx.map_path),
+                        "rdl_file": f"{root_ctx.map_ir.name}.rdl",
+                    }
+                )
+                (stage_rdl / "manifest.json").write_text(
+                    json.dumps({"top": root_ctx.map_ir.name, "compile_order": manifest_entries}, indent=2, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+        except RDLCompileError:
+            return 2, bag
+        except Exception as exc:
+            bag.error("E_PEAKRDL", root_ctx.map_ir.loc, f"Map 导出异常: {exc}")
+            return 2, bag
+
+        # Commit staged outputs to out_dir only after all targets succeed (M17)
+        try:
+            out.mkdir(parents=True, exist_ok=True)
+            for subdir in ("rdl", "html", "cheader", "uvm", "ipxact"):
+                if subdir in target_set and (stage / subdir).exists():
+                    shutil.copytree(stage / subdir, out / subdir, dirs_exist_ok=True)
+            if "summary" in target_set:
+                for fname in (f"{root_ctx.map_ir.name}_addr_map.md", f"{root_ctx.map_ir.name}_addr_map.csv"):
+                    src_f = stage / fname
+                    if src_f.exists():
+                        shutil.copy2(src_f, out / fname)
+        except OSError as exc:
+            bag.error("E001_BAD_HEADER", SourceLoc(file=str(out), row=1), f"写入输出目录失败: {exc}")
+            return 3, bag
 
     return 0, bag

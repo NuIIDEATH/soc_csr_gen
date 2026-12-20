@@ -95,16 +95,56 @@ def prepare_ipxact_xml(
     elif "ipxact" in ns_uri or ns_uri:
         ET.register_namespace("ipxact", ns_uri)
 
-    # Locate memoryMaps
+    # Locate memoryMaps (with single addressBlock fallback per M20)
     mem_maps = [el for el in root.iter() if _local_tag(el.tag) == "memoryMap"]
     if not mem_maps:
-        bag.error(
-            "E502_IMPORT_FAILED",
-            SourceLoc(file=str(src), row=1),
-            "IP-XACT XML 中未找到任何 <memoryMap> 元素。",
-            import_chain=import_chain,
-        )
-        return None
+        addr_blocks = [el for el in root.iter() if _local_tag(el.tag) == "addressBlock"]
+        if not addr_blocks:
+            bag.error(
+                "E502_IMPORT_FAILED",
+                SourceLoc(file=str(src), row=1),
+                "IP-XACT XML 中未找到任何 <memoryMap> 或 <addressBlock> 元素。",
+                import_chain=import_chain,
+            )
+            return None
+        ab_cands = [(ab, _find_child_text(ab, "name") or "") for ab in addr_blocks]
+        if top_name:
+            matched_abs = [ab for ab, nm in ab_cands if nm == top_name]
+            if len(matched_abs) != 1:
+                names_str = ", ".join(nm for _, nm in ab_cands)
+                bag.error(
+                    "E502_IMPORT_FAILED",
+                    loc,
+                    f"IP-XACT '{src.name}' 中未找到唯一匹配的 addressBlock '{top_name}'。",
+                    raw_value=top_name,
+                    hint=f"可选 addressBlock: {names_str}。",
+                    import_chain=import_chain,
+                )
+                return None
+            target_ab = matched_abs[0]
+        elif len(ab_cands) > 1:
+            names_str = ", ".join(nm for _, nm in ab_cands)
+            bag.error(
+                "E502_IMPORT_FAILED",
+                loc,
+                f"IP-XACT '{src.name}' 包含多个 addressBlock ({names_str})，请在 TopName 列显式指定。",
+                import_chain=import_chain,
+            )
+            return None
+        else:
+            target_ab = ab_cands[0][0]
+        ns = _ns_prefix(root.tag)
+        comp = ET.Element(f"{ns}component")
+        for tag_n, text_v in (("vendor", "csr_gen"), ("library", "import"), ("name", "wrapped"), ("version", "1.0")):
+            el = ET.SubElement(comp, f"{ns}{tag_n}")
+            el.text = text_v
+        mms = ET.SubElement(comp, f"{ns}memoryMaps")
+        target_mm = ET.SubElement(mms, f"{ns}memoryMap")
+        mm_nm = ET.SubElement(target_mm, f"{ns}name")
+        mm_nm.text = _find_child_text(target_ab, "name") or "default_map"
+        target_mm.append(target_ab)
+        root = comp
+        mem_maps = [target_mm]
 
     candidates: list[tuple[ET.Element, str]] = []
     for mm in mem_maps:
@@ -113,10 +153,28 @@ def prepare_ipxact_xml(
 
     target_mm: ET.Element | None = None
     if top_name:
-        for mm, nm in candidates:
-            if nm == top_name:
-                target_mm = mm
-                break
+        exact_mms = [mm for mm, nm in candidates if nm == top_name]
+        if len(exact_mms) > 1:
+            bag.error(
+                "E502_IMPORT_FAILED",
+                loc,
+                f"IP-XACT '{src.name}' 存在 {len(exact_mms)} 个同名 memoryMap '{top_name}'，存在歧义。",
+                raw_value=top_name,
+                import_chain=import_chain,
+            )
+            return None
+        if len(exact_mms) == 1:
+            target_mm = exact_mms[0]
+        elif len(candidates) == 1:
+            # Fallback: match addressBlock name inside the sole memoryMap (M20)
+            sole_mm = candidates[0][0]
+            abs_in_mm = [ch for ch in sole_mm if _local_tag(ch.tag) == "addressBlock"]
+            matched_abs = [ab for ab in abs_in_mm if (_find_child_text(ab, "name") or "") == top_name]
+            if len(matched_abs) == 1:
+                for ab in abs_in_mm:
+                    if ab is not matched_abs[0]:
+                        sole_mm.remove(ab)
+                target_mm = sole_mm
         if target_mm is None:
             names_str = ", ".join(nm for _, nm in candidates)
             bag.error(

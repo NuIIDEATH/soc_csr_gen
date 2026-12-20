@@ -73,7 +73,7 @@ def parse_map_sheet(sheet: SheetData, bag: DiagnosticBag) -> MapIR | None:
 
     map_ir = MapIR(loc=m_entry[2], name=mod_name, desc=mod_desc)
 
-    cursor = 0
+    prev_end = 0
     seen_insts: dict[str, SourceLoc] = {}
 
     for row_idx, row in sheet.rows:
@@ -194,11 +194,11 @@ def parse_map_sheet(sheet: SheetData, bag: DiagnosticBag) -> MapIR | None:
                     str(exc),
                     raw_value=c_val,
                 )
-                base_addr = cursor
+                base_addr = prev_end
         else:
-            base_addr = cursor
+            base_addr = prev_end
 
-        cursor = max(cursor, base_addr + window_size)
+        prev_end = base_addr + window_size
 
         # SourceType / SourcePath
         src_type = "AUTO"

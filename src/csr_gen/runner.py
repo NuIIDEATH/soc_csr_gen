@@ -203,6 +203,19 @@ def run_block_gen(
                 uvm_dir.mkdir(parents=True, exist_ok=True)
                 UVMExporter().export(root, str(uvm_dir / f"{block.name}_ral.sv"), reuse_class_definitions=True)
             if "ipxact" in target_set:
+                from systemrdl.node import MemNode as RdlMemNode
+                from systemrdl.node import RegNode as RdlRegNode
+
+                top_node = root.top
+                top_mems = [c.inst_name for c in top_node.children() if isinstance(c, RdlMemNode)]
+                top_regs = [c.inst_name for c in top_node.children() if isinstance(c, RdlRegNode)]
+                if top_mems and top_regs:
+                    bag.warn(
+                        "W_IPXACT_MEM_DROPPED",
+                        block.loc,
+                        f"PeakRDL IP-XACT 导出限制: addrmap '{block.name}' 同时包含 reg 与 mem，存储器节点 ({', '.join(top_mems)}) 将不会出现在 IP-XACT XML 中。",
+                        hint="如需在 IP-XACT 中保留独立存储器，请将其拆分为独立 addrmap 或在 Map 层单独挂载。",
+                    )
                 ix_dir = stage / "ipxact"
                 ix_dir.mkdir(parents=True, exist_ok=True)
                 IPXACTExporter().export(root, str(ix_dir / f"{block.name}.xml"))
