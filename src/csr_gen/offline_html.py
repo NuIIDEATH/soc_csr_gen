@@ -44,7 +44,7 @@ class _InstanceExporter(HTMLExporter):
         if isinstance(node, RegNode):
             entry["regwidth"] = node.get_property("regwidth")
             reset_by_name = {
-                f.inst_name: (f.get_property("reset") is not None)
+                f.inst_name: isinstance(f.get_property("reset"), int)
                 for f in node.fields(skip_not_present=self.skip_not_present)
             }
             for ral_field in entry.get("fields", []):

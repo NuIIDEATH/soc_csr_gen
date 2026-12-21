@@ -45,6 +45,10 @@ def _set_child_text(elem: ET.Element, name: str, value: str, *, before_tag: str 
             if _local_tag(ch.tag) == before_tag:
                 elem.insert(idx, new_el)
                 return
+    for idx, ch in enumerate(elem):
+        if _local_tag(ch.tag) == "name":
+            elem.insert(idx + 1, new_el)
+            return
     elem.insert(0, new_el)
 
 

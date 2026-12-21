@@ -133,34 +133,24 @@ def _render_field(fn: FieldNode, indent: str) -> list[str]:
 
 def _render_scope_items(items: list[ScopeItem], indent: str) -> list[str]:
     """Render scope items in dependency-safe order:
-    PropNode -> SignalNode -> EnumNode -> (RegNode / MemNode / RegFileNode / RsvdNode) -> BindNode.
+    SignalNode -> EnumNode -> (PropNode / RegNode / MemNode / RegFileNode / RsvdNode in table order) -> BindNode.
     """
-    props_nodes: list[PropNode] = []
     signal_nodes: list[SignalNode] = []
     enum_nodes: list[EnumNode] = []
-    addr_nodes: list[RegNode | MemNode | RegFileNode | RsvdNode] = []
+    body_nodes: list[PropNode | RegNode | MemNode | RegFileNode | RsvdNode] = []
     bind_nodes: list[BindNode] = []
 
     for item in items:
-        if isinstance(item, PropNode):
-            props_nodes.append(item)
-        elif isinstance(item, SignalNode):
+        if isinstance(item, SignalNode):
             signal_nodes.append(item)
         elif isinstance(item, EnumNode):
             enum_nodes.append(item)
         elif isinstance(item, BindNode):
             bind_nodes.append(item)
-        elif isinstance(item, (RegNode, MemNode, RegFileNode, RsvdNode)):
-            addr_nodes.append(item)
+        elif isinstance(item, (PropNode, RegNode, MemNode, RegFileNode, RsvdNode)):
+            body_nodes.append(item)
 
     lines: list[str] = []
-
-    for item in props_nodes:
-        lines.append(_src_comment(item.loc, "PROP", indent))
-        raw = item.raw.strip()
-        if not raw.endswith(";"):
-            raw += ";"
-        lines.append(f"{indent}{raw}")
 
     for item in signal_nodes:
         lines.append(_src_comment(item.loc, f"SIGNAL '{item.name}'", indent))
@@ -186,8 +176,14 @@ def _render_scope_items(items: list[ScopeItem], indent: str) -> list[str]:
                 lines.append(f"{ei}{it.name} = 0x{it.value:X};")
         lines.append(f"{indent}}};")
 
-    for item in addr_nodes:
-        if isinstance(item, RsvdNode):
+    for item in body_nodes:
+        if isinstance(item, PropNode):
+            lines.append(_src_comment(item.loc, "PROP", indent))
+            raw = item.raw.strip()
+            if not raw.endswith(";"):
+                raw += ";"
+            lines.append(f"{indent}{raw}")
+        elif isinstance(item, RsvdNode):
             lines.append(_src_comment(item.loc, f"RSVD(gap) '{item.name}'", indent))
             off = item.computed_offset if item.computed_offset is not None else (item.offset or 0)
             header_line = f"{indent}// RSVD(gap) {item.name}: [0x{off:04X}, 0x{off + item.size_bytes:04X}) ({item.size_bytes}B)"

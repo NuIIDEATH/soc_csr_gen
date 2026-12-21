@@ -97,6 +97,32 @@ def build_block_ir_from_sheet(
     return block
 
 
+def run_block_lint(
+    sheet: SheetData,
+    cfg: AccessMapConfig,
+    bag: DiagnosticBag,
+    src_dir: str | Path,
+) -> int:
+    """Validate Block sheet through IR expansion, validator, RDL emission, and PeakRDL compile/elaborate."""
+    block = build_block_ir_from_sheet(sheet, cfg, bag)
+    if block is None or bag.has_errors():
+        return 1
+    with tempfile.TemporaryDirectory(prefix="csr_gen_lint_") as stage_td:
+        rdl_path = Path(stage_td) / f"{block.name}.rdl"
+        source_map = SourceMap()
+        emit_block_rdl(block, rdl_path, source_map=source_map)
+        rdlc = make_compiler(bag, source_map)
+        try:
+            rdlc.compile_file(str(rdl_path), incl_search_paths=[str(Path(src_dir).resolve())])
+            rdlc.elaborate(top_def_name=block.name)
+        except RDLCompileError:
+            return 2
+        except Exception as exc:
+            bag.error("E_PEAKRDL", block.loc, f"PeakRDL 编译/Elaborate 异常: {exc}")
+            return 2
+    return 0
+
+
 def build_block_ir(
     xlsx_path: str | Path,
     cfg: AccessMapConfig,

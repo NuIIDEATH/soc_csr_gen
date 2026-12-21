@@ -1378,7 +1378,7 @@ button.csr-bit:hover {
     width: 1%;
 }
 
-.csr-addr-table td:nth-child(3) {
+.csr-addr-table.csr-has-abs-addr td:nth-child(3) {
     white-space: nowrap;
 }
 
@@ -1406,7 +1406,7 @@ button.csr-bit:hover {
     font-weight: 700;
 }
 
-.csr-child td:nth-child(3) {
+.csr-addr-table.csr-has-abs-addr .csr-child td:nth-child(3) {
     padding-left: calc(0.75rem + var(--csr-depth, 1) * 1rem);
 }
 

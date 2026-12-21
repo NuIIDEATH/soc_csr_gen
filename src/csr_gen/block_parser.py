@@ -825,6 +825,15 @@ def parse_block_sheet(
             else:
                 try:
                     sig_props, _ = parse_rdl_props(j_val)
+                    for pk in list(sig_props):
+                        if pk.startswith(("reg:", "field:", "mem:", "rf:")):
+                            bag.error(
+                                "E012_BAD_SYNTAX",
+                                sheet.cell_loc(row_idx, "J", context=f"SIGNAL '{c_val}'"),
+                                f"SIGNAL 行不支持跨作用域属性前缀 '{pk}'。",
+                                raw_value=j_val,
+                            )
+                            sig_props.pop(pk, None)
                 except ValueError as exc:
                     bag.error(
                         "E012_BAD_SYNTAX",
@@ -1172,8 +1181,9 @@ def parse_block_sheet(
                         raw_value=j_val,
                     )
             intr_stride: int | None = None
-            if "stride" in parsed_j:
-                s_val = parsed_j.pop("stride")
+            intr_stride_keys = [k for k in list(parsed_j) if (k[4:] if k.startswith("reg:") else k) == "stride"]
+            for sk in intr_stride_keys:
+                s_val = parsed_j.pop(sk)
                 if not isinstance(s_val, str) or not s_val.strip():
                     bag.error(
                         "E012_BAD_SYNTAX",
@@ -1194,8 +1204,9 @@ def parse_block_sheet(
                             raw_value=j_val,
                         )
             suffix_list: list[str] | None = None
-            if "suffix" in parsed_j:
-                suf_val = parsed_j.pop("suffix")
+            intr_suffix_keys = [k for k in list(parsed_j) if (k[4:] if k.startswith("reg:") else k) == "suffix"]
+            for sk in intr_suffix_keys:
+                suf_val = parsed_j.pop(sk)
                 suffix_list = _parse_intr_suffix(
                     suf_val,
                     name,
@@ -1203,10 +1214,17 @@ def parse_block_sheet(
                     bag,
                     j_val,
                 )
+            for uk in list(parsed_j_unset):
+                if (uk[4:] if uk.startswith("reg:") else uk) in ("stride", "suffix"):
+                    parsed_j_unset.discard(uk)
 
             first_intr_is_rsvd = bool(d_val and d_val.lower() in RESERVED_FIELD_NAMES)
 
-            filtered_j_ops = [(op, k, v) for op, k, v in parsed_j_ops if k not in ("stride", "suffix")]
+            filtered_j_ops = [
+                (op, k, v)
+                for op, k, v in parsed_j_ops
+                if (k[4:] if k.startswith("reg:") else k) not in ("stride", "suffix")
+            ]
             event_ops: list[tuple[str, str, str | bool | None]] = []
             group_ops: list[tuple[str, str, str | bool | None]] = []
             if not d_val:

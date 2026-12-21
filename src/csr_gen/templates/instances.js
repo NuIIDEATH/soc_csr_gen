@@ -178,6 +178,7 @@
         }
         if (!replacements.length) return;
         const table = links[0].closest("table");
+        table.classList.add("csr-has-abs-addr");
         const th = document.createElement("th");
         th.textContent = "Address";
         table.rows[0].cells[0].after(th);

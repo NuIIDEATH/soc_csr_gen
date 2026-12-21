@@ -101,7 +101,7 @@ SV_KEYWORDS = frozenset("""
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _KIND_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(?:\(([^)]*)\))?$")
 _REGNAME_RE = re.compile(
-    r"^([A-Za-z_][A-Za-z0-9_]*)((?:\[\s*[^\]]+\s*\])*)(?:\s*\+=\s*([0-9a-zA-Z_]+))?$"
+    r"^([A-Za-z_][A-Za-z0-9_]*)((?:\[\s*[^\]]+\s*\])*)(?:\s*\+=\s*([0-9a-zA-Z_.]+))?$"
 )
 _BITS_RANGE_RE = re.compile(r"^(\[)?\s*(\d+)\s*:\s*(\d+)\s*(\])?$")
 _BITS_SINGLE_RE = re.compile(r"^(\[)?\s*(\d+)\s*(\])?$")
@@ -400,7 +400,7 @@ def parse_rdl_props_ops(raw: str) -> list[tuple[str, str, str | bool | None]]:
             continue
         if p.startswith("!"):
             key = p[1:].strip()
-            if not key:
+            if not key or "=" in key:
                 raise ValueError(f"无效的取消属性语法 '{p}'。")
             ops.append(("unset", key, None))
         elif "=" in p:

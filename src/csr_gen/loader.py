@@ -87,7 +87,7 @@ def _norm_cell(val: object) -> str:
         return ""
     if isinstance(val, bool):
         return "true" if val else "false"
-    if isinstance(val, (datetime.time, datetime.timedelta, datetime.datetime)):
+    if isinstance(val, (datetime.time, datetime.timedelta, datetime.datetime, datetime.date)):
         return str(val)
     if isinstance(val, float) and val.is_integer():
         return str(int(val))
@@ -233,7 +233,7 @@ def load_sheet(xlsx_path: str | Path, bag: DiagnosticBag, *, sheet_name: str | N
                 (isinstance(v_frm, str) and v_frm.startswith("="))
                 or (isinstance(v_frm, ArrayFormula) and bool(v_frm.text))
             )
-            if v_val is None and is_uncached_formula:
+            if v_val is None and is_uncached_formula and cell_v.data_type != "str":
                 raw_f = v_frm.text if isinstance(v_frm, ArrayFormula) else v_frm
                 bag.error(
                     "E005_UNCACHED_FORMULA",
@@ -243,7 +243,7 @@ def load_sheet(xlsx_path: str | Path, bag: DiagnosticBag, *, sheet_name: str | N
                     hint="请在 Excel / LibreOffice / WPS 中重新打开并保存文件以刷新公式缓存。",
                 )
                 return ""
-            if isinstance(v_val, (datetime.time, datetime.timedelta, datetime.datetime)):
+            if isinstance(v_val, (datetime.time, datetime.timedelta, datetime.datetime, datetime.date)):
                 data.excel_time_cells.add((r, col_l))
             return _norm_cell(v_val)
 

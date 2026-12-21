@@ -233,6 +233,7 @@ def _build_map_tree(
 
     ctx = _MapContext(map_ir=map_ir, map_path=resolved_map, import_chain=list(import_chain))
     active_stack.append(resolved_map)
+    err_mark = len(bag.errors)
 
     try:
         for entry in map_ir.entries:
@@ -467,6 +468,15 @@ def _build_map_tree(
                 if res is None:
                     continue
                 cleaned_xml, uniq_name = res
+                if not _register_module_owner(
+                    uniq_name,
+                    src_candidate,
+                    SourceLoc(file=str(src_candidate), row=1),
+                    module_owners,
+                    bag,
+                    child_chain,
+                ):
+                    continue
                 prep = _PreparedSubmap(
                     key=cache_key,
                     source_type="IPXACT",
@@ -476,6 +486,7 @@ def _build_map_tree(
                     import_chain=child_chain,
                 )
                 prepared_cache[cache_key] = prep
+                prepared_cache[(str(src_candidate), "IPXACT", uniq_name)] = prep
                 compiler.compile(prep)
                 ctx.entry_types[entry.inst_name] = uniq_name
             elif st == "RAL":
@@ -537,7 +548,7 @@ def _build_map_tree(
                 elem_bytes = entry.stride
             else:
                 elem_bytes = max(1, entry.window_size // n_elems)
-            if elem_bytes % 4 == 0:
+            if elem_bytes % 4 == 0 and ((entry.base_addr or 0) % 4 == 0):
                 memwidth = 32
                 mementries = max(1, elem_bytes // 4)
             else:
@@ -555,8 +566,23 @@ def _build_map_tree(
                 }
             )
 
-    # H01: Do NOT emit this map's .rdl when local errors exist or module name is invalid/colliding
-    if has_local_err or not owner_ok:
+    # Check for SystemRDL lexical shadowing: inst_name == addrmap type_name used in same map
+    used_type_names = set(ctx.entry_types.values())
+    shadow_err = False
+    for entry in map_ir.entries:
+        if entry.kind == "SUBMAP" and entry.inst_name in used_type_names:
+            bag.error(
+                "E003_DUPLICATE_NAME",
+                entry.cell_locs.get("inst_name", entry.loc),
+                f"SUBMAP 实例名 '{entry.inst_name}' 与当前 Map 中引用的 addrmap 类型名重名，会触发 SystemRDL 作用域遮蔽。",
+                raw_value=entry.inst_name,
+                hint=f"请为实例名添加前缀，例如 'u_{entry.inst_name}'。",
+                import_chain=import_chain,
+            )
+            shadow_err = True
+
+    # H01: Do NOT emit this map's .rdl when local or child errors exist or module name is invalid/colliding
+    if has_local_err or not owner_ok or shadow_err or len(bag.errors) > err_mark:
         return ctx
     map_rdl_path = _safe_rdl_path(rdl_dir, map_ir.name)
     if map_rdl_path is None:

@@ -82,7 +82,7 @@ _CALL_RE = re.compile(
     r"([A-Za-z_][A-Za-z0-9_]*(?:\s*\[[^\]]*\])*(?:\s*\.\s*[A-Za-z_][A-Za-z0-9_]*(?:\s*\[[^\]]*\])*)*)\s*\((.*)\)\s*;?\s*$",
     re.DOTALL,
 )
-_ASSIGN_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_.\s]*?)\s*=\s*(.+)$", re.DOTALL)
+_ASSIGN_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_.\s\[\]]*?)\s*=\s*(.+)$", re.DOTALL)
 _MAX_FOR_ITERS = 65536
 _MAX_TOTAL_UNROLL = 100000
 _MAX_SHIFT_BITS = 1024
@@ -364,7 +364,7 @@ def _fmt_sv_env_val(v: int) -> str:
 
 
 _SV_LIT_OR_IDENT_RE = re.compile(
-    r"((?:\d+)?'[sS]?[bBoOdDhH]\s*[0-9a-fA-F_]+)|(\b[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*\b)"
+    r"((?:\d+)?'[sS]?[bBoOdDhH]\s*[0-9a-fA-F_]+)|((?<![A-Za-z0-9_$])[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*\b)"
 )
 
 
@@ -462,7 +462,7 @@ def _fast_eval_simple_arith(expr: str) -> int | None:
         return None
 
     result = _eval_node(tree)
-    if result is None or result >= (1 << 32):
+    if result is None or result >= (1 << 31):
         return None
     return result
 
@@ -872,17 +872,32 @@ def _collect_ast(
         param_types: dict[str, str] = {}
         virtual_methods = set()
         for item in node.items:
-            if type(item).__name__ == "ClassMethodDeclarationSyntax" and any(
+            item_kind = type(item).__name__
+            if item_kind == "ClassMethodDeclarationSyntax" and any(
                 q.valueText == "virtual" for q in item.qualifiers
             ):
                 proto = getattr(item.declaration, "prototype", item.declaration)
                 virtual_methods.add(proto.name.getLastToken().valueText)
+            elif item_kind == "ClassMethodPrototypeSyntax" and any(
+                q.valueText == "virtual" for q in item.qualifiers
+            ):
+                proto = getattr(item, "prototype", item)
+                if hasattr(proto, "name"):
+                    virtual_methods.add(proto.name.getLastToken().valueText)
         if node.parameters is not None:
             for declaration in node.parameters.declarations:
+                decl_kind = type(declaration).__name__
+                if decl_kind == "TypeParameterDeclarationSyntax":
+                    for port in getattr(declaration, "declarators", []):
+                        if hasattr(port, "name"):
+                            param_types[port.name.valueText] = "type"
+                            defaults[port.name.valueText] = None
+                    continue
                 for port in getattr(declaration, "declarators", []):
                     if hasattr(port, "name"):
-                        param_types[port.name.valueText] = str(declaration.type)
-                        defaults[port.name.valueText] = str(port.initializer.expr) if port.initializer else None
+                        param_types[port.name.valueText] = str(getattr(declaration, "type", ""))
+                        init_node = getattr(port, "initializer", None)
+                        defaults[port.name.valueText] = str(init_node.expr) if init_node is not None and hasattr(init_node, "expr") else None
         classes[qname] = _ClassRaw(
             name=qname,
             base_name=base_name,

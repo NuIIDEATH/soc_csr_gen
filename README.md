@@ -116,6 +116,9 @@ Handwritten RDL sources share compilation context in mount order; referenced typ
 | `W005_SV_KEYWORD` | WARN | Identifier collides with a SystemVerilog reserved keyword |
 | `W006_ARRAY_BIND_SKIPPED` | WARN | Dynamic property binding inside an array cannot be expressed as a flat `BIND` row and was skipped |
 | `W007_NO_RESET_FIELD` | WARN | `from-rdl` exported a required-reset field without a reset value (annotated `!reset`; add a reset value to pass `lint`) |
+| `W008_MIXED_ADDRMAP_SKIPPED` | WARN | `from-rdl` skipped a sub-`addrmap` in `block` mode or a top-level `reg`/`regfile` in `map` mode |
+| `W008_INLINE_SUBMAP` | WARN | `from-rdl` encountered an anonymous inline child `addrmap` in `map` mode |
+| `E_PEAKRDL` / `W_PEAKRDL` | ERROR / WARN | Diagnostic reported directly by the SystemRDL compiler or PeakRDL exporter (exit code 2 on error) |
 | `E101_BIT_OUT_OF_RANGE` | ERROR | Field MSB exceeds explicit `regwidth` |
 | `W101_WIDE_REG_INFERRED` | WARN | Field exceeds default width; `regwidth`/`accesswidth` inferred automatically |
 | `E102_BIT_OVERLAP` | ERROR | Overlapping bit slices within the same register (including `rsvd`) |

@@ -362,12 +362,24 @@ def _validate_reg_fields(
         for k in list(fn.unset_props):
             fn.rdl_props.pop(k, None)
 
-        # W107: explicit paritycheck on pure wire field (sw=r, hw=w, no we/wel)
+        # W107 & paritycheck on pure wire field
         sw_p = fn.rdl_props.get("sw")
         hw_p = fn.rdl_props.get("hw")
         has_we = (fn.rdl_props.get("we") is True) or (fn.rdl_props.get("wel") is True)
+        is_pure_wire = (
+            sw_p == "r"
+            and hw_p == "w"
+            and not has_we
+            and not fn.rdl_props.get("hwset")
+            and not fn.rdl_props.get("hwclr")
+            and not fn.rdl_props.get("onread")
+            and not fn.rdl_props.get("counter")
+            and fn.rdl_props.get("sticky") is not True
+            and fn.rdl_props.get("stickybit") is not True
+            and fn.intr_mod in (None, "nonsticky intr")
+        )
         explicit_parity = fn.rdl_props.get("paritycheck") is True
-        if sw_p == "r" and hw_p == "w" and not has_we and explicit_parity:
+        if is_pure_wire and explicit_parity:
             bag.warn(
                 "W107_PARITY_ON_WIRE",
                 fn.cell_locs.get("props", fn.loc),
@@ -378,19 +390,12 @@ def _validate_reg_fields(
         if parity_default and "paritycheck" in fn.unset_props:
             fn.rdl_props["paritycheck"] = False
             fn.unset_props.discard("paritycheck")
+        elif parity_default and is_pure_wire and not explicit_parity and fn.rdl_props.get("paritycheck") is not False:
+            fn.rdl_props["paritycheck"] = False
 
         # 1.9: paritycheck on a field with local storage requires an explicit reset value
         eff_parity = fn.rdl_props.get("paritycheck") is True or (
             parity_default and fn.rdl_props.get("paritycheck") is not False and "paritycheck" not in fn.unset_props
-        )
-        is_pure_wire = (
-            sw_p == "r"
-            and hw_p == "w"
-            and not has_we
-            and not fn.rdl_props.get("hwset")
-            and not fn.rdl_props.get("hwclr")
-            and not fn.rdl_props.get("counter")
-            and fn.intr_mod in (None, "nonsticky intr")
         )
         if eff_parity and not reg.external and not in_external and not is_pure_wire and fn.reset_val is None:
             bag.error(
@@ -893,7 +898,8 @@ def _validate_scope(
 
         tloc = _trig_loc(item)
         for trig in triggers_to_check:
-            parts = trig.split(".")
+            trig_target = trig.split("->", 1)[0].strip() if "->" in trig else trig
+            parts = trig_target.split(".")
             base_trig = _strip_index(parts[0])
             if base_trig in all_signals:
                 sig = all_signals[base_trig]
@@ -957,7 +963,22 @@ def _validate_scope(
                 fn.rdl_props.get("resetsignal") if isinstance(fn.rdl_props.get("resetsignal"), str) else None
             )
             if isinstance(rst_sig, str) and rst_sig:
-                if rst_sig not in all_signals:
+                resolved_sig: SignalNode | None = all_signals.get(rst_sig)
+                if resolved_sig is None and "." in rst_sig:
+                    sig_parts = [_strip_index(p) for p in rst_sig.split(".")]
+                    if sig_parts[0] in all_regfiles:
+                        cur_children = all_regfiles[sig_parts[0]].children
+                        for seg in sig_parts[1:-1]:
+                            nxt_rf = next((c for c in cur_children if isinstance(c, RegFileNode) and c.name == seg), None)
+                            if nxt_rf is None:
+                                cur_children = []
+                                break
+                            cur_children = nxt_rf.children
+                        resolved_sig = next(
+                            (c for c in cur_children if isinstance(c, SignalNode) and c.name == sig_parts[-1]),
+                            None,
+                        )
+                if resolved_sig is None:
                     bag.error(
                         "E302_BAD_RESET_SIGNAL",
                         fn.cell_locs.get("props", fn.loc),
@@ -965,7 +986,7 @@ def _validate_scope(
                         raw_value=rst_sig,
                     )
                 else:
-                    sig_props = all_signals[rst_sig].props
+                    sig_props = resolved_sig.props
                     has_pol = (sig_props.get("activehigh") is True) or (sig_props.get("activelow") is True)
                     has_rst_timing = (
                         (sig_props.get("field_reset") is True)
@@ -978,7 +999,7 @@ def _validate_scope(
                             fn.cell_locs.get("props", fn.loc),
                             f"信号 '{rst_sig}' 用作 resetsignal 但缺少极性 (activehigh/activelow) 或复位属性 (async/sync/field_reset)。",
                             raw_value=rst_sig,
-                            related_loc=all_signals[rst_sig].loc,
+                            related_loc=resolved_sig.loc,
                             hint="次级复位信号请在 SIGNAL 行填写 activehigh/activelow 与 async/sync（同层已有 @reset 时无需再写 field_reset）。",
                         )
 

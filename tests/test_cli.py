@@ -72,6 +72,13 @@ def test_cli_init_lint_gen_and_exit_codes(tmp_path: Path, monkeypatch):
     wsw = wbw["Sheet1"]
     wsw.cell(11, 1, "SIGNAL")
     wsw.cell(11, 3, "sig_def")  # triggers W003_SIGNAL_DEFAULT_POLARITY
+    wsw.cell(12, 1, "REG")
+    wsw.cell(12, 2, "0x0")
+    wsw.cell(12, 3, "R0")
+    wsw.cell(12, 4, "f")
+    wsw.cell(12, 5, "[0]")
+    wsw.cell(12, 6, "RW")
+    wsw.cell(12, 7, "0")
     save_workbook_atomic(wbw, warn_blk, overwrite=True)
     assert runner.invoke(main, ["lint", str(warn_blk)]).exit_code == 0
     assert runner.invoke(main, ["lint", str(warn_blk), "--strict"]).exit_code == 1

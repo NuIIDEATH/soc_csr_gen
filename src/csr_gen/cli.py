@@ -12,7 +12,7 @@ from .block_parser import VALID_CPUIFS
 from .config import load_access_map
 from .diagnostics import DiagnosticBag, SourceLoc
 from .loader import load_sheet
-from .runner import build_block_ir_from_sheet, run_block_gen
+from .runner import run_block_gen, run_block_lint
 from .template_gen import generate_block_template, generate_map_template
 
 
@@ -206,8 +206,10 @@ def cmd_lint(
     sheet_type = t_entry[0].lower() if t_entry else ""
     exit_code = 0
     if sheet_type == "block":
-        build_block_ir_from_sheet(sheet, cfg, bag)
-        if bag.has_errors() or (strict and bag.has_warnings()):
+        blk_code = run_block_lint(sheet, cfg, bag, input_file.resolve().parent)
+        if blk_code != 0:
+            exit_code = blk_code
+        elif strict and bag.has_warnings():
             exit_code = 1
     elif sheet_type == "map":
         from .map_runner import run_map_lint

@@ -318,13 +318,19 @@ def generate_block_template(
     # 4-layer Conditional formatting (Row 11:1510), all gated by COUNTA($A11:$K11)>0
     active_gate = 'COUNTA($A11:$K11)>0,LEFT(TRIM($A11),1)<>"#",LEFT(TRIM($A11),2)<>"//"'
     rf_cond = 'LEFT($Z11,7)="REGFILE",$Z11="EXT_REGFILE"'
+    forbid_reset_acc = [
+        f'UPPER(TRIM($F11))="{k.upper()}"'
+        for k, spec in cfg.field_access.items()
+        if spec.reset_policy == "forbidden"
+    ]
+    forbid_reset_expr = ",".join(forbid_reset_acc) if forbid_reset_acc else "FALSE"
     raw_masks = {
         "B": 'OR(AND($A11="",$C11="",$Z11<>""),$Z11="END_REGFILE",$Z11="SIGNAL",$Z11="ENUM",$Z11="INCLUDE",$Z11="PROP",$Z11="BIND")',
         "C": 'OR(AND($A11="",$C11="",$Z11<>""),$Z11="END_REGFILE",$Z11="PROP",$Z11="BIND")',
         "D": f'OR($Z11="MEM",{rf_cond},$Z11="END_REGFILE",LEFT($Z11,4)="RSVD",$Z11="SIGNAL",$Z11="INCLUDE",$Z11="PROP",$Z11="BIND")',
         "E": f'OR({rf_cond},$Z11="END_REGFILE",$Z11="SIGNAL",$Z11="ENUM",$Z11="INCLUDE",$Z11="PROP",$Z11="BIND")',
         "F": f'OR({rf_cond},$Z11="END_REGFILE",LEFT($Z11,4)="RSVD",$Z11="SIGNAL",$Z11="ENUM",$Z11="INCLUDE",$Z11="PROP",$Z11="BIND",LOWER(TRIM($D11))="rsvd",LOWER(TRIM($D11))="reserved",TRIM($D11)="-")',
-        "G": f'OR($Z11="MEM",{rf_cond},$Z11="END_REGFILE",LEFT($Z11,4)="RSVD",$Z11="SIGNAL",$Z11="INCLUDE",$Z11="PROP",$Z11="BIND",UPPER(TRIM($F11))="RO",LOWER(TRIM($D11))="rsvd",LOWER(TRIM($D11))="reserved",TRIM($D11)="-")',
+        "G": f'OR($Z11="MEM",{rf_cond},$Z11="END_REGFILE",LEFT($Z11,4)="RSVD",$Z11="SIGNAL",$Z11="INCLUDE",$Z11="PROP",$Z11="BIND",{forbid_reset_expr},LOWER(TRIM($D11))="rsvd",LOWER(TRIM($D11))="reserved",TRIM($D11)="-")',
         "H": f'OR(AND($A11="",$C11="",$Z11<>""),$Z11="EXT_REG",LEFT($Z11,4)="INTR",$Z11="MEM",{rf_cond},$Z11="END_REGFILE",LEFT($Z11,4)="RSVD",$Z11="SIGNAL",$Z11="ENUM",$Z11="INCLUDE",$Z11="PROP",$Z11="BIND")',
         "I": f'OR(LEFT($Z11,4)="INTR",$Z11="MEM",{rf_cond},$Z11="END_REGFILE",LEFT($Z11,4)="RSVD",$Z11="SIGNAL",$Z11="ENUM",$Z11="INCLUDE",$Z11="PROP",$Z11="BIND",LOWER(TRIM($D11))="rsvd",LOWER(TRIM($D11))="reserved",TRIM($D11)="-")',
         "J": 'OR($Z11="END_REGFILE",LEFT($Z11,4)="RSVD",$Z11="ENUM",$Z11="INCLUDE",AND($A11="",$C11="",OR(LOWER(TRIM($D11))="rsvd",LOWER(TRIM($D11))="reserved",TRIM($D11)="-")))',

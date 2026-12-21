@@ -219,13 +219,15 @@ def _collect_block_stats(top: AddrmapNode) -> tuple[int, SignalNode | None, bool
                 storage_parity.append(bool(node.get_property("paritycheck", default=False)))
 
     default_rw = widths.most_common(1)[0][0] if widths else 32
-    default_rst: SignalNode | None = None
+    rst_signals: list[SignalNode] = []
     for ch in top.children():
         if isinstance(ch, SignalNode) and (
             ch.get_property("field_reset", default=False) or ch.get_property("cpuif_reset", default=False)
         ):
-            default_rst = ch
-            break
+            rst_signals.append(ch)
+    default_rst: SignalNode | None = None
+    if len(rst_signals) == 1:
+        default_rst = rst_signals[0]
     global_parity = bool(storage_parity) and all(storage_parity)
     return default_rw, default_rst, global_parity
 
@@ -307,7 +309,7 @@ def _build_block_rows(
         # 1. Signals first so Shadow/resetsignal references are declared before use
         for ch in scope.children():
             if isinstance(ch, SignalNode):
-                if is_root and default_rst is not None and ch.inst_name == default_rst.inst_name:
+                if is_root and default_rst is not None and ch.get_path() == default_rst.get_path():
                     continue
                 sig_props = _format_signal_props(ch)
                 sig_desc = (ch.get_property("desc", default="") or "").strip()
@@ -411,9 +413,12 @@ def _build_block_rows(
                             f_props.append(intr_kw)
                     rst_sig = fn.get_property("resetsignal", default=None)
                     if isinstance(rst_sig, SignalNode) and (
-                        default_rst is None or rst_sig.inst_name != default_rst.inst_name
+                        default_rst is None or rst_sig.get_path() != default_rst.get_path()
                     ):
-                        f_props.append(f"resetsignal={_format_ref_path(rst_sig, root_prefix)}")
+                        if rst_sig.parent == scope:
+                            f_props.append(f"resetsignal={rst_sig.inst_name}")
+                        else:
+                            f_props.append(f"resetsignal={_format_ref_path(rst_sig, root_prefix)}")
 
                     # Parity handling
                     if not is_ext and fn.implements_storage:
@@ -495,6 +500,16 @@ def _build_block_rows(
     return rows
 
 
+def _calc_map_window_size(ch: AddressableNode) -> int:
+    total = ch.total_size
+    if getattr(ch, "is_array", False) and getattr(ch, "array_stride", None) and getattr(ch, "array_dimensions", None):
+        n_elems = 1
+        for dim in ch.array_dimensions:
+            n_elems *= dim
+        return max(total, n_elems * ch.array_stride)
+    return total
+
+
 def _build_map_rows(
     top: AddrmapNode,
     out_parent: Path,
@@ -507,7 +522,7 @@ def _build_map_rows(
         if isinstance(ch, AddrmapNode):
             inst_decl = _format_inst_decl(ch)
             base_str = f"0x{ch.raw_address_offset:08X}"
-            win_str = f"0x{ch.total_size:X}"
+            win_str = f"0x{_calc_map_window_size(ch):X}"
             desc = (ch.get_property("desc", default="") or "").strip()
             orig_def = getattr(ch.inst, "original_def", None)
             if not getattr(orig_def, "type_name", None):
@@ -529,7 +544,7 @@ def _build_map_rows(
         elif isinstance(ch, MemNode):
             inst_decl = _format_inst_decl(ch)
             base_str = f"0x{ch.raw_address_offset:08X}"
-            win_str = f"0x{ch.total_size:X}"
+            win_str = f"0x{_calc_map_window_size(ch):X}"
             desc = (ch.get_property("desc", default="") or "").strip()
             rows.append(["MEM", inst_decl, base_str, win_str, "", "", "", desc])
         elif isinstance(ch, (RegNode, RegfileNode)):
@@ -539,6 +554,12 @@ def _build_map_rows(
                 f"Map 模式已跳过顶层寄存器/寄存器组 '{ch.inst_name}'；如需导出寄存器明细请改用 --type block。",
             )
     return rows
+
+
+def _write_str_cell(ws: Any, row: int, col: int, val: Any) -> None:
+    cell = ws.cell(row, col, val)
+    if isinstance(val, str):
+        cell.data_type = "s"
 
 
 def convert_rdl_to_excel(
@@ -647,12 +668,12 @@ def convert_rdl_to_excel(
                 ws = wb["Sheet1"]
                 top_desc = (top.get_property("desc", default="") or "").strip()
                 if top_desc:
-                    ws.cell(3, 2, top_desc)
+                    _write_str_cell(ws, 3, 2, top_desc)
                 rows = _build_map_rows(top, out.resolve().parent, src.resolve(), bag, SourceLoc(file=str(src), row=1))
                 for idx, vals in enumerate(rows):
                     for c, v in enumerate(vals, start=1):
                         if v != "":
-                            ws.cell(6 + idx, c, v)
+                            _write_str_cell(ws, 6 + idx, c, v)
                 save_workbook_atomic(wb, out, overwrite=overwrite)
             finally:
                 wb.close()
@@ -665,16 +686,16 @@ def convert_rdl_to_excel(
             ws = wb["Sheet1"]
             top_desc = (top.get_property("desc", default="") or "").strip()
             if top_desc:
-                ws.cell(2, 3, top_desc)
-            ws.cell(3, 2, str(default_rw))
+                _write_str_cell(ws, 2, 3, top_desc)
+            _write_str_cell(ws, 3, 2, str(default_rw))
             if default_rst is not None:
-                ws.cell(4, 2, default_rst.inst_name)
-                ws.cell(4, 3, _infer_reset_style(default_rst))
+                _write_str_cell(ws, 4, 2, default_rst.inst_name)
+                _write_str_cell(ws, 4, 3, _infer_reset_style(default_rst))
             else:
-                ws.cell(4, 2, "NONE")
-                ws.cell(4, 3, "")
-            ws.cell(5, 2, cpuif.strip().lower())
-            ws.cell(8, 2, "true" if global_parity else "false")
+                _write_str_cell(ws, 4, 2, "NONE")
+                _write_str_cell(ws, 4, 3, "")
+            _write_str_cell(ws, 5, 2, cpuif.strip().lower())
+            _write_str_cell(ws, 8, 2, "true" if global_parity else "false")
 
             rows = _build_block_rows(
                 top, cfg, default_rw, default_rst, global_parity, bag, SourceLoc(file=str(src), row=1)
@@ -682,7 +703,7 @@ def convert_rdl_to_excel(
             for idx, vals in enumerate(rows):
                 for c, v in enumerate(vals, start=1):
                     if v != "":
-                        ws.cell(11 + idx, c, v)
+                        _write_str_cell(ws, 11 + idx, c, v)
             save_workbook_atomic(wb, out, overwrite=overwrite)
         finally:
             wb.close()

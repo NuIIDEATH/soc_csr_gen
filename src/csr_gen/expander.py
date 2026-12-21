@@ -472,12 +472,23 @@ def _expand_intr(
                             hint="请将 F (Access) 列的边沿类型设为 NONSTICKY。",
                         )
                     continue
+                if bare in _INTR_MOD_PROPS:
+                    if comp == "raw":
+                        bag.error(
+                            "E104_INTR_INVALID",
+                            ev.cell_locs.get("props", ev.loc),
+                            f"INTR '{ig.name}' 事件 '{ev.name}' 不能在 RDL_Props 中直接写 '{bare}'。",
+                            raw_value=pk,
+                            hint="请将 F (Access) 列的边沿类型设为 POS/NEG/BOTH/LEVEL/NONSTICKY。",
+                        )
+                    continue
                 if bare in _RAW_ONLY_INTR_PROPS and comp != "raw":
                     continue
                 if op == "set" and bare in _STORAGE_ONLY_PROPS and is_non_storage:
                     continue
                 event_ops.append((op, pk, pv))
 
+            keep_ev_reset = bool(ev.reset_raw and reset_val == ev.reset_val)
             fn = FieldNode(
                 loc=ev.loc,
                 cell_locs=dict(ev.cell_locs),
@@ -485,8 +496,9 @@ def _expand_intr(
                 msb=ev.msb,
                 lsb=ev.lsb,
                 access=ev.access,
-                reset_raw=ev.reset_raw if (ev.reset_raw and reset_val == ev.reset_val) else (None if reset_val is None else str(reset_val)),
+                reset_raw=ev.reset_raw if keep_ev_reset else (None if reset_val is None else str(reset_val)),
                 reset_val=reset_val,
+                reset_lit_width=ev.reset_lit_width if keep_ev_reset else None,
                 rdl_props=props,
                 intr_mod=intr_mod if comp == "raw" else None,
                 desc=ev.desc,
