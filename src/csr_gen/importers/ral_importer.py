@@ -445,20 +445,26 @@ def _fast_eval_simple_arith(expr: str) -> int | None:
             right = _eval_node(node.right)
             if left is None or right is None:
                 return None
+            res_val: int | None = None
             if isinstance(node.op, py_ast.Add):
-                return left + right
-            if isinstance(node.op, py_ast.Sub):
-                return (left - right) if left >= right else None
-            if isinstance(node.op, py_ast.Mult):
-                return left * right
-            if isinstance(node.op, py_ast.LShift):
+                res_val = left + right
+            elif isinstance(node.op, py_ast.Sub):
+                res_val = (left - right) if left >= right else None
+            elif isinstance(node.op, py_ast.Mult):
+                res_val = left * right
+            elif isinstance(node.op, py_ast.LShift):
                 if right < 0 or right > _MAX_SHIFT_BITS:
                     return None
-                return left << right
-            if isinstance(node.op, py_ast.RShift):
+                res_val = left << right
+            elif isinstance(node.op, py_ast.RShift):
                 if right < 0 or right > _MAX_SHIFT_BITS:
                     return None
-                return left >> right
+                res_val = left >> right
+            else:
+                return None
+            if res_val is None or res_val >= (1 << 31):
+                return None
+            return res_val
         return None
 
     result = _eval_node(tree)
@@ -1671,13 +1677,13 @@ def _parse_block_class(
 
             am = _ASSIGN_RE.match(txt)
             if am and re.search(r"\bcreate_map\s*\(", am.group(2)):
-                map_var = _strip_this(am.group(1))
+                map_var, _ = _resolve_indexed_name(_strip_this(am.group(1)), env)
                 cm_create = re.search(r"\bcreate_map\s*\((.*)\)", am.group(2), re.DOTALL)
                 _register_created_map(map_var, cm_create.group(1) if cm_create else "", env, line, src_file, on_dyn)
                 return
             if am:
-                lhs_var = _strip_this(am.group(1))
-                rhs_var = _strip_this(am.group(2).rstrip(";").strip())
+                lhs_var, _ = _resolve_indexed_name(_strip_this(am.group(1)), env)
+                rhs_var, _ = _resolve_indexed_name(_strip_this(am.group(2).rstrip(";").strip()), env)
                 resolved_rhs = _resolve_map_alias(bi, rhs_var)
                 if resolved_rhs in bi.maps:
                     bi.map_aliases[lhs_var] = resolved_rhs
@@ -1698,7 +1704,8 @@ def _parse_block_class(
                 # R17: `set_default_map(m)` updates default_map
                 m_arg = named.get("map") or (pos[0] if pos else "")
                 if m_arg:
-                    resolved_m = _resolve_map_alias(bi, _strip_this(m_arg))
+                    m_name, _ = _resolve_indexed_name(_strip_this(m_arg), env)
+                    resolved_m = _resolve_map_alias(bi, m_name)
                     if resolved_m in bi.maps:
                         bi.map_aliases["default_map"] = resolved_m
                         bi.explicit_default_map = resolved_m

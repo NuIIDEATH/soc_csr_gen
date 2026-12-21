@@ -16,7 +16,7 @@ Excel (.xlsx) -> Loader -> Parser -> Expander -> Validator -> Emitter (.rdl + So
 
 - **Block Sheet (`@type: block`)**: Single-IP register specification producing `.rdl`, SystemVerilog RTL, UVM RAL, C header, IP-XACT, and standalone HTML.
 - **Map Sheet (`@type: map`)**: Subsystem / SoC integration sheet that recursively mounts child Maps, Block `.xlsx` files, handwritten `.rdl`, IP-XACT `.xml`, and UVM RAL (`.sv`/`.svh`/`.f`, statically analyzed via `pyslang` AST).
-- **Zero-VBA Interactive Excel Templates**: Uses a hidden `_dropdowns` sheet, `DefinedName` ranges, hidden helper column `Z`, 5-layer `FormulaRule` conditional formatting (section banners / structural row dividers / 3-tier error-mask-required checks / `Kind` & `Access` font-color syntax highlighting / new-block surface fill), live `OVERVIEW` formula counters, `LEGEND` badges, column-header-only comments, `@` text formatting, and a built-in English `Guide` reference tab.
+- **Zero-VBA Interactive Excel Templates**: Uses a hidden `_dropdowns` sheet, `DefinedName` ranges, hidden helper column `Z`, 5-layer `FormulaRule` conditional formatting (section banners / 3-tier error-mask-required checks / structural row dividers / `Kind` & `Access` font-color syntax highlighting / new-block surface fill), live `OVERVIEW` formula counters, `LEGEND` badges, column-header-only comments, `@` text formatting, and a built-in English `Guide` reference tab.
 
 ## Quick Start
 
@@ -175,4 +175,4 @@ Handwritten RDL sources share compilation context in mount order; referenced typ
 
 ## License
 
-This project is licensed under the [MIT License](LICENSE).
+This project is licensed under the [MIT License](LICENSE). Generated outputs under `examples/output/` embed static frontend assets from PeakRDL-html (MIT), Font Awesome Free (CC BY 4.0 / SIL OFL / MIT), and fonts bundled with the PeakRDL ecosystem.

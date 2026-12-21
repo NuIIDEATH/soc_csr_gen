@@ -488,7 +488,9 @@ def _expand_intr(
                     continue
                 event_ops.append((op, pk, pv))
 
-            keep_ev_reset = bool(ev.reset_raw and reset_val == ev.reset_val)
+            keep_ev_reset = bool(
+                comp in ("en", "mask", "halten", "haltmask") and ev.reset_raw and ev.reset_val is not None
+            )
             fn = FieldNode(
                 loc=ev.loc,
                 cell_locs=dict(ev.cell_locs),

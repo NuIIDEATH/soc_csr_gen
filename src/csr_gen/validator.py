@@ -965,19 +965,31 @@ def _validate_scope(
             if isinstance(rst_sig, str) and rst_sig:
                 resolved_sig: SignalNode | None = all_signals.get(rst_sig)
                 if resolved_sig is None and "." in rst_sig:
-                    sig_parts = [_strip_index(p) for p in rst_sig.split(".")]
+                    raw_sig_parts = rst_sig.split(".")
+                    sig_parts = [_strip_index(p) for p in raw_sig_parts]
                     if sig_parts[0] in all_regfiles:
-                        cur_children = all_regfiles[sig_parts[0]].children
-                        for seg in sig_parts[1:-1]:
+                        cur_rf = all_regfiles[sig_parts[0]]
+                        _validate_indices(
+                            raw_sig_parts[0], cur_rf.array_dims, rst_sig, fn.cell_locs.get("props", fn.loc), cur_rf.loc, bag
+                        )
+                        cur_children = cur_rf.children
+                        for raw_seg, seg in zip(raw_sig_parts[1:-1], sig_parts[1:-1], strict=True):
                             nxt_rf = next((c for c in cur_children if isinstance(c, RegFileNode) and c.name == seg), None)
                             if nxt_rf is None:
                                 cur_children = []
                                 break
+                            _validate_indices(
+                                raw_seg, nxt_rf.array_dims, rst_sig, fn.cell_locs.get("props", fn.loc), nxt_rf.loc, bag
+                            )
                             cur_children = nxt_rf.children
                         resolved_sig = next(
                             (c for c in cur_children if isinstance(c, SignalNode) and c.name == sig_parts[-1]),
                             None,
                         )
+                        if resolved_sig is not None:
+                            _validate_indices(
+                                raw_sig_parts[-1], [], rst_sig, fn.cell_locs.get("props", fn.loc), resolved_sig.loc, bag
+                            )
                 if resolved_sig is None:
                     bag.error(
                         "E302_BAD_RESET_SIGNAL",

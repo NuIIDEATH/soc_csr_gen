@@ -116,7 +116,7 @@ def cmd_ref(access_map: Path | None, diag_format: str) -> None:
                 }
                 for name, edge in cfg.intr_edge.items()
             },
-            "mem_access": {name: dict(props) for name, props in cfg.mem_access.items()},
+            "mem_access": {name: props.model_dump() for name, props in cfg.mem_access.items()},
             "kind_aliases": dict(cfg.kind_aliases),
             "cpuifs": list(VALID_CPUIFS),
         }

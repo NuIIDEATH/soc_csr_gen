@@ -566,15 +566,15 @@ def _build_map_tree(
                 }
             )
 
-    # Check for SystemRDL lexical shadowing: inst_name == addrmap type_name used in same map
+    # Check for SystemRDL lexical shadowing: any entry inst_name == addrmap type_name used in same map
     used_type_names = set(ctx.entry_types.values())
     shadow_err = False
     for entry in map_ir.entries:
-        if entry.kind == "SUBMAP" and entry.inst_name in used_type_names:
+        if entry.inst_name in used_type_names:
             bag.error(
                 "E003_DUPLICATE_NAME",
                 entry.cell_locs.get("inst_name", entry.loc),
-                f"SUBMAP 实例名 '{entry.inst_name}' 与当前 Map 中引用的 addrmap 类型名重名，会触发 SystemRDL 作用域遮蔽。",
+                f"{entry.kind} 实例名 '{entry.inst_name}' 与当前 Map 中引用的 addrmap 类型名重名，会触发 SystemRDL 作用域遮蔽。",
                 raw_value=entry.inst_name,
                 hint=f"请为实例名添加前缀，例如 'u_{entry.inst_name}'。",
                 import_chain=import_chain,

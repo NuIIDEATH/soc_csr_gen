@@ -620,6 +620,7 @@ def parse_block_sheet(
                                         if sv <= 0:
                                             raise ValueError("stride 必须大于 0。")
                                         active_node.stride = sv
+                                        active_node.cell_locs["prop:stride"] = j_loc
                                     except ValueError as exc:
                                         bag.error("E012_BAD_SYNTAX", j_loc, f"INTR stride 非法: {exc}", raw_value=str(v))
                                 continue
@@ -824,7 +825,7 @@ def parse_block_sheet(
                 )
             else:
                 try:
-                    sig_props, _ = parse_rdl_props(j_val)
+                    sig_props, sig_unset = parse_rdl_props(j_val)
                     for pk in list(sig_props):
                         if pk.startswith(("reg:", "field:", "mem:", "rf:")):
                             bag.error(
@@ -834,6 +835,14 @@ def parse_block_sheet(
                                 raw_value=j_val,
                             )
                             sig_props.pop(pk, None)
+                    for uk in list(sig_unset):
+                        if uk.startswith(("reg:", "field:", "mem:", "rf:")):
+                            bag.error(
+                                "E012_BAD_SYNTAX",
+                                sheet.cell_loc(row_idx, "J", context=f"SIGNAL '{c_val}'"),
+                                f"SIGNAL 行不支持跨作用域属性前缀 '!{uk}'。",
+                                raw_value=j_val,
+                            )
                 except ValueError as exc:
                     bag.error(
                         "E012_BAD_SYNTAX",

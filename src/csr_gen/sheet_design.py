@@ -136,7 +136,7 @@ def layout_sheet(ws: Worksheet, metadata: list[tuple[str, str, str]]) -> None:
 
         stats = [
             ("Registers", '=COUNTIF(A11:A1510,"REG")+COUNTIF(A11:A1510,"EXT_REG")+COUNTIFS(A11:A1510,"",C11:C1510,"<>")'),
-            ("Fields", '=COUNTIFS(D11:D1510,"<>",D11:D1510,"<>rsvd",D11:D1510,"<>reserved",D11:D1510,"<>-",A11:A1510,"<>#*",A11:A1510,"<>//*")-COUNTIFS(Z11:Z1510,"ENUM",D11:D1510,"<>")'),
+            ("Fields", '=COUNTIFS(D11:D1510,"<>",D11:D1510,"<>rsvd",D11:D1510,"<>reserved",D11:D1510,"<>-",A11:A1510,"<>#*",A11:A1510,"<>//*")-COUNTIFS(Z11:Z1510,"ENUM",D11:D1510,"<>",A11:A1510,"<>#*",A11:A1510,"<>//*")'),
             ("INTR Groups", '=COUNTIF(A11:A1510,"INTR*")'),
             ("MEM / RF", '=COUNTIF(A11:A1510,"MEM")+COUNTIF(A11:A1510,"REGFILE*")+COUNTIF(A11:A1510,"EXT_REGFILE")'),
         ]

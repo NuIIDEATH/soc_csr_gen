@@ -324,15 +324,37 @@ def _build_block_rows(
                 reg_decl = _format_inst_decl(ch)
                 reg_desc = (ch.get_property("desc", default="") or "").strip()
 
-                # Shadow column
+                # Shadow column (prefer scope-local path inside REGFILE; skip unexpressible cross-array refs)
+                def _fmt_shadow_trig(trig: Any, mode_ch: str, reg_inst_name: str = ch.inst_name) -> str:
+                    if trig is None:
+                        return mode_ch
+                    target_node = trig.node if isinstance(trig, PropertyReference) else trig
+                    scope_path = scope.get_path()
+                    if not is_root and hasattr(target_node, "get_path"):
+                        t_path = target_node.get_path()
+                        if t_path.startswith(scope_path + "."):
+                            trig_str = _format_ref_path(trig, scope_path)
+                        else:
+                            trig_str = _format_ref_path(trig, root_prefix)
+                    else:
+                        trig_str = _format_ref_path(trig, root_prefix)
+                    if "[]" in trig_str:
+                        bag.warn(
+                            "W006_ARRAY_BIND_SKIPPED",
+                            src_loc,
+                            f"数组跨作用域 Shadow 触发源 '{reg_inst_name}: {mode_ch}:{trig_str}' 无法用扁平路径表达，已降级为 '{mode_ch}'。",
+                        )
+                        return mode_ch
+                    return f"{mode_ch}:{trig_str}"
+
                 shadow_parts: list[str] = []
                 if not is_ext:
                     if ch.get_property("buffer_writes", default=False):
                         wt = ch.get_property("wbuffer_trigger", default=None)
-                        shadow_parts.append(f"W:{_format_ref_path(wt, root_prefix)}" if wt is not None else "W")
+                        shadow_parts.append(_fmt_shadow_trig(wt, "W"))
                     if ch.get_property("buffer_reads", default=False):
                         rt = ch.get_property("rbuffer_trigger", default=None)
-                        shadow_parts.append(f"R:{_format_ref_path(rt, root_prefix)}" if rt is not None else "R")
+                        shadow_parts.append(_fmt_shadow_trig(rt, "R"))
                 shadow_str = "; ".join(shadow_parts)
 
                 # Register-level RDL_Props
