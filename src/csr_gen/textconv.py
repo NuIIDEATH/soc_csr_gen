@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from openpyxl.utils import get_column_letter
+from openpyxl.utils import column_index_from_string
 from openpyxl.worksheet.formula import ArrayFormula
 
 from .loader import _norm_cell, _sheet_has_type_directive, load_workbook_checked
@@ -39,13 +39,22 @@ def _masked_merged_coords(ws) -> set[tuple[int, int]]:
 
 
 def _visible_cols(ws, max_col: int) -> list[int]:
-    cols: list[int] = []
-    for c in range(1, max_col + 1):
-        dim = ws.column_dimensions.get(get_column_letter(c))
-        if dim is not None and dim.hidden:
+    hidden: set[int] = set()
+    for key, dim in ws.column_dimensions.items():
+        if not dim.hidden:
             continue
-        cols.append(c)
-    return cols
+        c_min = dim.min
+        c_max = dim.max
+        if c_min is None or c_max is None:
+            try:
+                idx = column_index_from_string(str(key))
+                c_min = idx if c_min is None else c_min
+                c_max = idx if c_max is None else c_max
+            except ValueError:
+                continue
+        for c in range(max(1, int(c_min)), min(max_col, int(c_max)) + 1):
+            hidden.add(c)
+    return [c for c in range(1, max_col + 1) if c not in hidden]
 
 
 def _render_worksheet(ws_val, ws_frm) -> str:

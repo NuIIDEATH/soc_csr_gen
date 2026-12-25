@@ -101,7 +101,7 @@
             const reMrd = new RegExp(`\\bmrd\\s+(${HEX_TOK})(?:\\s*(?:->|=|:)?\\s*(${HEX_TOK}|\\d+))?`, "i");
             const reKvAddr = new RegExp(`\\b(?:addr|address|offset|off)\\s*[:=]\\s*(${HEX_TOK}|\\d+)`, "i");
             const reKvData = new RegExp(`\\b(?:data|val|value|wdata|rdata)\\s*[:=]\\s*(${HEX_TOK}|\\d+)`, "i");
-            const reSimpleOp = new RegExp(`^\\s*([WRwr])(?:RITE|EAD)?\\s*[,:\\s]+\\s*(${HEX_TOK})(?:\\s*(?:->|[,:=\\s])+\\s*(${HEX_TOK}|\\d+))?`);
+            const reSimpleOp = new RegExp(`^\\s*([WRwr])(?:RITE|EAD)?\\s*[,:\\s]+\\s*(${HEX_TOK})(?:\\s*(?:->|[,:=\\s])+\\s*(${HEX_TOK}|\\d+))?\\s*$`, "i");
             const reSimplePair = new RegExp(`^\\s*(${HEX_TOK})\\s*[:=,]\\s*(${HEX_TOK}|\\d+)\\s*$`);
             const reReadKw = /(?:^|[^A-Za-z0-9])(?:read|rd)(?:[^A-Za-z0-9]|$)|_(?:read|rd)\b/i;
             const reWriteKw = /(?:^|[^A-Za-z0-9])(?:write|wr)(?:[^A-Za-z0-9]|$)|_(?:write|wr)\b/i;
@@ -188,6 +188,15 @@
                     }
                 }
                 if (!parsed) {
+                    let m = body.match(reSimpleOp);
+                    if (m) {
+                        const op = m[1].toUpperCase() === "R" ? "R" : "W";
+                        parsed = { op, rawAddr: toBigInt(m[2]), val: m[3] ? toBigInt(m[3]) : null, busBits: 32, explicitBusBits: false };
+                    } else if ((m = body.match(reSimplePair))) {
+                        parsed = { op: "W", rawAddr: toBigInt(m[1]), val: toBigInt(m[2]), busBits: 32, explicitBusBits: false };
+                    }
+                }
+                if (!parsed) {
                     const isRead = reReadKw.test(body);
                     const isWrite = reWriteKw.test(body);
                     if (isRead || isWrite) {
@@ -203,15 +212,6 @@
                                 parsed = { op: "R", rawAddr: toBigInt(hexes[0]), val: null, busBits: 32, explicitBusBits: false };
                             }
                         }
-                    }
-                }
-                if (!parsed) {
-                    let m = body.match(reSimpleOp);
-                    if (m) {
-                        const op = m[1].toUpperCase() === "R" ? "R" : "W";
-                        parsed = { op, rawAddr: toBigInt(m[2]), val: m[3] ? toBigInt(m[3]) : null, busBits: 32, explicitBusBits: false };
-                    } else if ((m = body.match(reSimplePair))) {
-                        parsed = { op: "W", rawAddr: toBigInt(m[1]), val: toBigInt(m[2]), busBits: 32, explicitBusBits: false };
                     }
                 }
                 if (!parsed) continue;
@@ -364,11 +364,27 @@
             this.mode = opts.mode || "hw";
             this.autoCommitSignals = Boolean(opts.autoCommitSignals);
             this.defaultBusBits = opts.busBits || 32;
+            this.idxOffset = opts.idxOffset || 0;
             this.diagnostics = [];
             this.lineMeta = new Array(this.entries.length);
             this.checkpoints = [];
             this.memories = new Map();
+            this._isolateCache = new Map();
             this._runAll();
+        }
+
+        getIsolated(fromIdx) {
+            const start = Math.max(0, fromIdx ?? 0);
+            if (start === 0 && this.idxOffset === 0) return this;
+            if (this._isolateCache.has(start)) return this._isolateCache.get(start);
+            const sub = new ReplayEngine(this.resolver, this.entries.slice(start), {
+                mode: this.mode,
+                autoCommitSignals: this.autoCommitSignals,
+                busBits: this.defaultBusBits,
+                idxOffset: this.idxOffset + start,
+            });
+            this._isolateCache.set(start, sub);
+            return sub;
         }
 
         _initRegState(hit) {
@@ -448,7 +464,8 @@
             return hitPath === boundFull;
         }
 
-        _stepOne(map, memMap, entry, idx, collectDiags) {
+        _stepOne(map, memMap, entry, localIdx, collectDiags) {
+            const idx = localIdx + this.idxOffset;
             const meta = { idx, line: entry.line, op: entry.op, hit: null, diags: [], event: null };
             const addDiag = (code, msg, extra = {}) => {
                 const d = { code, line: entry.line, idx, msg, ...extra };
@@ -692,7 +709,8 @@
                 }
                 const allPulse = Boolean(st.node.fields?.length) && st.node.fields.every(f => f.sp);
                 if (st.writeCount >= 3 && !st.node.ext && !allPulse) {
-                    this.diagnostics.push({ code: "MULTI_WRITE_HOTSPOT", line: st.events.at(-1)?.line || 0, idx: st.events.at(-1)?.idx ?? 0, regPath: st.path, msg: `${st.path} was written ${st.writeCount} times` });
+                    const lastW = [...st.events].reverse().find(e => e.op === "W") || st.events.at(-1);
+                    this.diagnostics.push({ code: "MULTI_WRITE_HOTSPOT", line: lastW?.line || 0, idx: lastW?.idx ?? 0, regPath: st.path, msg: `${st.path} was written ${st.writeCount} times` });
                 }
             }
         }
@@ -726,18 +744,10 @@
 
             let baseState, endState, rangeDiags;
             if (isolate) {
-                const subEntries = this.entries.slice(start, end + 1);
-                const sub = new ReplayEngine(this.resolver, subEntries, {
-                    mode: this.mode, autoCommitSignals: this.autoCommitSignals, busBits: this.defaultBusBits,
-                });
+                const iso = this.getIsolated(start);
                 baseState = new Map();
-                endState = sub.finalState;
-                // Remap event idx back to original indices
-                for (const st of endState.values()) {
-                    for (const ev of st.events) ev.idx += start;
-                    for (const bl of st.fieldBlame.values()) bl.lastIdx += start;
-                }
-                rangeDiags = sub.diagnostics.map(d => ({ ...d, idx: (d.idx ?? 0) + start }));
+                endState = iso.stateAt(end - start);
+                rangeDiags = iso.diagnostics.filter(d => d.idx >= start && d.idx <= end);
             } else {
                 baseState = start > 0 ? this.stateAt(start - 1) : new Map();
                 endState = this.stateAt(end);
@@ -801,10 +811,8 @@
         let metas = replay.lineMeta;
         let metaOff = 0;
         if (opts.isolate) {
-            const sub = new ReplayEngine(replay.resolver, replay.entries.slice(start, end + 1), {
-                mode: replay.mode, autoCommitSignals: replay.autoCommitSignals, busBits: replay.defaultBusBits,
-            });
-            metas = sub.lineMeta;
+            const iso = replay.getIsolated(start);
+            metas = iso.lineMeta;
             metaOff = start;
         }
         const lines = [];
@@ -1015,7 +1023,10 @@
                 };
             }
             const fromIdx = this.windowA !== null ? this.windowA : 0;
-            const finalSt = ui.replay?.finalState?.get(path);
+            const srcEngine = (this.isolate && this.windowA !== null && ui.replay)
+                ? ui.replay.getIsolated(fromIdx)
+                : ui.replay;
+            const finalSt = srcEngine?.finalState?.get(path);
             const allEvents = finalSt ? finalSt.events.filter(ev => ev.idx >= fromIdx) : [];
             if (!this.atBaseline && ui.rangeData?.regs.has(path)) {
                 return { ...ui.rangeData.regs.get(path), allEvents };
@@ -1041,7 +1052,7 @@
                 const m = new Map();
                 for (const d of ui.dumpDecoded) {
                     m.set(d.path, {
-                        writes: 1, reads: 0, pulses: 0, changed: true, hasError: false, pending: false,
+                        writes: 0, reads: 0, pulses: 0, changed: true, hasError: false, pending: false,
                         baseHex: fmtHex(d.resetVal, d.width), endHex: fmtHex(d.val, d.width),
                     });
                 }
@@ -1174,7 +1185,7 @@
         }
     }
 
-    function recomputeTrace() {
+    function recomputeTrace({ preserveRange = false, collapseInput = false } = {}) {
         const res = ensureResolver();
         if (!res) return;
         const baseOffset = toBigInt(ui.baseOffsetStr) ?? 0n;
@@ -1182,22 +1193,47 @@
         ui.replay = new ReplayEngine(res, ui.entries, { mode: ui.mode, autoCommitSignals: ui.autoCommit });
         session.source = "trace";
         session.active = ui.entries.length > 0;
-        ui.rangeStart = null;
-        ui.anchorIdx = null;
-        session.windowA = null;
-        session.windowALine = 0;
-        session.isolate = false;
-        session.atBaseline = false;
         if (ui.entries.length === 0) {
+            ui.rangeStart = null;
+            ui.anchorIdx = null;
             ui.cursor = -1;
-            session.windowB = -1; session.windowBLine = 0;
+            session.windowA = null;
+            session.windowALine = 0;
+            session.windowB = -1;
+            session.windowBLine = 0;
+            session.isolate = false;
+            session.atBaseline = false;
             ui.inputCollapsed = false;
+        } else if (preserveRange) {
+            const maxIdx = ui.entries.length - 1;
+            let nextCur = ui.cursor < 0 ? maxIdx : Math.max(0, Math.min(ui.cursor, maxIdx));
+            if (ui.rangeStart !== null) {
+                ui.rangeStart = Math.max(0, Math.min(ui.rangeStart, maxIdx));
+                if (nextCur < ui.rangeStart) nextCur = ui.rangeStart;
+                session.windowA = ui.rangeStart;
+                session.windowALine = ui.entries[ui.rangeStart].line;
+            } else {
+                session.windowA = null;
+                session.windowALine = 0;
+                session.isolate = false;
+            }
+            if (ui.anchorIdx !== null) ui.anchorIdx = Math.max(0, Math.min(ui.anchorIdx, maxIdx));
+            else ui.anchorIdx = nextCur;
+            ui.cursor = nextCur;
+            session.windowB = nextCur;
+            session.windowBLine = ui.entries[nextCur].line;
+            if (collapseInput) ui.inputCollapsed = true;
         } else {
+            ui.rangeStart = null;
+            session.windowA = null;
+            session.windowALine = 0;
+            session.isolate = false;
+            session.atBaseline = false;
             ui.cursor = ui.entries.length - 1;
             ui.anchorIdx = ui.cursor;
             session.windowB = ui.cursor;
             session.windowBLine = ui.entries[ui.cursor].line;
-            ui.inputCollapsed = true;
+            if (collapseInput) ui.inputCollapsed = true;
         }
         ui.dom.toggleBtn?.classList.toggle("is-session-active", session.active);
         updateInputCollapseUI();
@@ -1210,6 +1246,7 @@
         ui.dumpDecoded = DumpDecoder.decode(ui.dumpText, res, { baseOffset: toBigInt(ui.baseOffsetStr) ?? 0n });
         session.source = "dump";
         session.active = ui.dumpDecoded.length > 0;
+        ui.dom.toggleBtn?.classList.toggle("is-session-active", session.active);
         renderDumpTable();
         syncSidebarAndMain(false);
     }
@@ -1280,7 +1317,9 @@
     function updateInputCollapseUI() {
         if (!ui.dom.inputWrap || !ui.dom.editLogBtn) return;
         ui.dom.inputWrap.hidden = ui.inputCollapsed;
-        ui.dom.editLogBtn.textContent = ui.entries.length ? `Log (${ui.entries.length}) [Edit]` : "Edit Log";
+        ui.dom.editLogBtn.textContent = ui.entries.length
+            ? `Log (${ui.entries.length}) [${ui.inputCollapsed ? "Edit" : "Hide"}]`
+            : "Edit Log";
     }
 
     function updateRangeControlsUI() {
@@ -1394,7 +1433,7 @@
 
         const applyDragAt = clientY => {
             const curIdx = resolveSlotIdx(clientY);
-            if (!dragging && (Math.abs(clientY - startY) > 4 || curIdx !== startIdx)) {
+            if (!dragging && curIdx !== startIdx) {
                 dragging = true;
                 ui.anchorIdx = startIdx;
             }
@@ -1684,7 +1723,29 @@
         expSel.onchange = () => {
             const v = expSel.value;
             expSel.value = "";
-            if (!v || !ui.replay) return;
+            if (!v) return;
+            if (session.source === "dump") {
+                if (!ui.dumpDecoded.length) return;
+                if (v === "md") {
+                    const md = "| Addr | Register | Reset | Value |\n|---|---|---|---|\n" +
+                        ui.dumpDecoded.map(d => `| \`${fmtHex(d.regBaseAddr, 32)}\` | \`${d.path}\` | \`${fmtHex(d.resetVal, d.width)}\` | \`${fmtHex(d.val, d.width)}\` |`).join("\n") + "\n";
+                    downloadText(md, "csr_dump_diff.md");
+                } else if (v === "json") {
+                    const payload = {
+                        source: "dump",
+                        registers: ui.dumpDecoded.map(d => ({
+                            addr: fmtHex(d.regBaseAddr, 32),
+                            path: d.path,
+                            reset: fmtHex(d.resetVal, d.width),
+                            value: fmtHex(d.val, d.width),
+                            fields: d.fields,
+                        })),
+                    };
+                    downloadText(JSON.stringify(payload, (_, val) => (typeof val === "bigint" ? "0x" + val.toString(16).toUpperCase() : val), 2), "csr_dump_diff.json");
+                }
+                return;
+            }
+            if (!ui.replay) return;
             const fromIdx = session.windowA !== null ? session.windowA : 0;
             const toIdx = session.windowB;
             if (v === "writel" || v === "devmem" || v === "mwl") {
@@ -1725,7 +1786,7 @@
             ui.baseOffsetStr = baseIn.value.trim() || "0x0";
             savePrefs({ baseOffset: ui.baseOffsetStr });
             if (ui.tab === "dump") recomputeDump();
-            else recomputeTrace();
+            else recomputeTrace({ preserveRange: true, collapseInput: false });
         };
         baseWrap.append(baseIn);
 
@@ -1733,11 +1794,11 @@
         modeSel.className = "csr-snippet-select";
         modeSel.innerHTML = '<option value="hw">HW</option><option value="raw">Raw</option>';
         modeSel.value = ui.mode;
-        modeSel.onchange = () => { ui.mode = modeSel.value; savePrefs({ mode: ui.mode }); recomputeTrace(); };
+        modeSel.onchange = () => { ui.mode = modeSel.value; savePrefs({ mode: ui.mode }); recomputeTrace({ preserveRange: true, collapseInput: false }); };
 
         const acLbl = mk("label", "csr-wb-ctrl");
         const acChk = document.createElement("input"); acChk.type = "checkbox"; acChk.checked = ui.autoCommit;
-        acChk.onchange = () => { ui.autoCommit = acChk.checked; savePrefs({ autoCommit: ui.autoCommit }); recomputeTrace(); };
+        acChk.onchange = () => { ui.autoCommit = acChk.checked; savePrefs({ autoCommit: ui.autoCommit }); recomputeTrace({ preserveRange: true, collapseInput: false }); };
         acLbl.append(acChk, document.createTextNode("AutoSig"));
 
         const editLogBtn = mk("button", "csr-wb-btn", "Edit Log");
@@ -1845,7 +1906,7 @@
         const inputWrap = mk("div", "csr-wb-input-wrap");
         const ta = mk("textarea", "csr-wb-input");
         ta.placeholder = "Paste trace log (writel / devmem / mw.l / UVM / W 0x04 0x100 / TRIG sig) or drop a .log file anywhere...";
-        ta.oninput = () => { ui.rawText = ta.value; recomputeTrace(); };
+        ta.oninput = () => { ui.rawText = ta.value; recomputeTrace({ preserveRange: true, collapseInput: false }); };
         inputWrap.append(ta);
 
         const scrubber = mk("div", "csr-wb-scrubber");
@@ -1859,13 +1920,12 @@
                 return Math.round(ratio * (ui.entries.length - 1));
             };
             const startIdx = idxFromX(ev.clientX);
-            const startX = ev.clientX;
             let dragging = false;
             let lastIdx = startIdx;
 
             const onMove = mv => {
                 const curIdx = idxFromX(mv.clientX);
-                if (!dragging && (Math.abs(mv.clientX - startX) > 4 || curIdx !== startIdx)) {
+                if (!dragging && curIdx !== startIdx) {
                     dragging = true;
                     ui.anchorIdx = startIdx;
                 }
@@ -1952,13 +2012,27 @@
             issuesScroll.style.display = name === "issues" ? "block" : "none";
             if (name === "dump") {
                 if (ui.dumpText.trim()) recomputeDump();
-                else { session.source = "dump"; session.active = false; syncSidebarAndMain(false); }
+                else {
+                    session.source = "dump";
+                    session.active = false;
+                    ui.dom.toggleBtn?.classList.toggle("is-session-active", false);
+                    syncSidebarAndMain(false);
+                }
             } else {
                 if (ui.rawText.trim()) {
-                    if (session.source !== "trace" || !ui.replay) recomputeTrace();
-                    else syncSidebarAndMain(false);
+                    if (ui.replay) {
+                        session.source = "trace";
+                        session.active = ui.entries.length > 0;
+                        ui.dom.toggleBtn?.classList.toggle("is-session-active", session.active);
+                        refreshRangeAndSync(false);
+                    } else {
+                        recomputeTrace({ preserveRange: false, collapseInput: false });
+                    }
                 } else {
-                    session.source = "trace"; session.active = false; syncSidebarAndMain(false);
+                    session.source = "trace";
+                    session.active = false;
+                    ui.dom.toggleBtn?.classList.toggle("is-session-active", false);
+                    syncSidebarAndMain(false);
                 }
             }
         };
@@ -2029,7 +2103,7 @@
             ui.rawText = text;
             if (ui.dom.ta) ui.dom.ta.value = text;
             ui.dom.setTab?.("trace");
-            recomputeTrace();
+            recomputeTrace({ preserveRange: false, collapseInput: true });
         });
     });
 
@@ -2056,9 +2130,14 @@
                     ev.preventDefault();
                     applySelection({ cursor: ui.cursor + 1, anchorIdx: ui.cursor + 1 });
                 }
-            } else if (ev.key === "ArrowUp" && ui.cursor > 0) {
-                ev.preventDefault();
-                applySelection({ cursor: ui.cursor - 1, anchorIdx: ui.cursor - 1 });
+            } else if (ev.key === "ArrowUp" && !session.atBaseline) {
+                if (ui.cursor > 0) {
+                    ev.preventDefault();
+                    applySelection({ cursor: ui.cursor - 1, anchorIdx: ui.cursor - 1 });
+                } else if (ui.cursor === 0 && ui.entries.length) {
+                    ev.preventDefault();
+                    session.jumpToBaseline();
+                }
             }
         }
     });

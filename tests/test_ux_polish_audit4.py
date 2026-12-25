@@ -328,7 +328,7 @@ def test_b3_cli_version_ref_all_summary_quiet_and_error_sorting(tmp_path: Path):
 
     # 3.2: --version and ref
     res_v = runner.invoke(main, ["--version"])
-    assert res_v.exit_code == 0 and "1.0.0" in res_v.output
+    assert res_v.exit_code == 0 and "1.1.0" in res_v.output
     res_ref = runner.invoke(main, ["ref"])
     assert res_ref.exit_code == 0 and "RW1" in res_ref.output and "apb4-flat" in res_ref.output
 

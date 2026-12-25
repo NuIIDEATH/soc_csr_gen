@@ -56,7 +56,7 @@ def test_p1_2_cli_ref_json_output():
     assert "RW" in data["field_access"]
     assert "POS" in data["intr_edge"]
     assert "apb4-flat" in data["cpuifs"]
-    assert __version__ == "1.0.0"
+    assert __version__ == "1.1.0"
 
 
 def test_p1_3_parity_allows_nonsticky_intr_ro_wire(tmp_path: Path):

@@ -87,6 +87,7 @@
     let activeAddrTable = null;
     let previewPending = false;
     let addrChangedOnly = false;
+    let suppressEditorHook = false;
 
     window.csrRefreshTraceView = function csrRefreshTraceView() {
         syncTraceBannerAndReg();
@@ -271,14 +272,19 @@
                         ? regView.prevHex
                         : regView.baseHex)
                 : rstHex;
-            try { activeReg.lastVal = parseBigInt(prevHex); } catch (_) { activeReg.lastVal = activeReg.resetVal; }
+            activeReg.lastDeltaBits = [];
             editor.value = targetHex;
             editor.classList.remove("invalid");
             if (typeof update_field_value_testers === "function") {
-                update_field_value_testers();
-            } else {
-                refreshBits(true);
+                suppressEditorHook = true;
+                try {
+                    update_field_value_testers();
+                } finally {
+                    suppressEditorHook = false;
+                }
             }
+            try { activeReg.lastVal = parseBigInt(prevHex); } catch (_) { activeReg.lastVal = activeReg.resetVal; }
+            refreshBits(true);
         }
 
         // Field-level inline blame badges in Description column (cells[5])
@@ -1156,7 +1162,10 @@
         decorateNodeInfo(panel);
 
         const tables = Array.from(panel.querySelectorAll(":scope > table"));
-        if (!tables.length) return;
+        if (!tables.length) {
+            syncTraceBannerAndReg();
+            return;
+        }
 
         let primaryTable = null;
         if (node.fields && node.fields.length && byId("_RegValueTester")) {
@@ -1168,8 +1177,8 @@
                 activeAddrTable = primaryTable;
                 decorateAddressTable(primaryTable);
                 syncTraceAddressTable();
-                syncTraceBannerAndReg();
             }
+            syncTraceBannerAndReg();
         }
 
         for (const t of tables) {
@@ -1201,5 +1210,7 @@
         syncTraceAddressTable();
     };
 
-    userHooks.onRegValueEditorChange = () => refreshBits(true);
+    userHooks.onRegValueEditorChange = () => {
+        if (!suppressEditorHook) refreshBits(true);
+    };
 })();

@@ -241,7 +241,7 @@ def _expand_intr(
         if len(ig.suffix_list) != len(comps):
             bag.error(
                 "E104_INTR_INVALID",
-                ig.cell_locs.get("props", ig.loc),
+                ig.cell_locs.get("prop:suffix", ig.cell_locs.get("props", ig.loc)),
                 f"INTR '{ig.name}' 的 suffix 数量 ({len(ig.suffix_list)}) 与组件数量 ({len(comps)}) 不匹配。",
             )
             err = True

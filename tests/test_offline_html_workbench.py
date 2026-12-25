@@ -345,6 +345,56 @@ assert(mqScript.includes("mw.q 0x00000000 0x1122334455667788"), mqScript);
 // In isolate mode [1..1], second write to CTRL=0x01 is NOT a noop (since isolated from idx 0)
 const isoScript = exportReplayScript(wRep, 1, 1, "writel", {{ isolate: true }});
 assert(isoScript.includes("writel(0x00000001, 0x00000000);"), isoScript);
+
+// 8. Final patch regressions: P1-5 lowercase write/read + dec & mixed key-value, P1-4 Isolate RW1, P2-2 MULTI_WRITE_HOTSPOT line
+const lcEnts = TraceParser.parse("write 0x0004 1\\nread 0x0004 -> 0\\nwrite 0x0004 data=0x5\\nread 0x0004 rdata=0x7");
+assert.strictEqual(lcEnts.length, 4);
+assert.strictEqual(lcEnts[0].op, "W");
+assert.strictEqual(lcEnts[0].val, 1n);
+assert.strictEqual(lcEnts[1].op, "R");
+assert.strictEqual(lcEnts[1].val, 0n);
+assert.strictEqual(lcEnts[2].op, "W");
+assert.strictEqual(lcEnts[2].effAddr, 4n);
+assert.strictEqual(lcEnts[2].val, 5n);
+assert.strictEqual(lcEnts[3].op, "R");
+assert.strictEqual(lcEnts[3].effAddr, 4n);
+assert.strictEqual(lcEnts[3].val, 7n);
+
+// P1-4: Lock RW1 before A (idx 0), then write lock=0 at idx 1 -> Accumulate blocks it, Isolate [1..1] allows it
+const rw1Log = [
+    "W 0x00 0x10", // idx 0: locks RW1 field 'lock' (bit 4)
+    "W 0x00 0x00", // idx 1: writes lock=0 (RW1_ALREADY_LOCKED in Accumulate, clean in Isolate)
+    "W 0x00 0x01", // idx 2: writes en=1, lock=0 (no lock change)
+].join("\\n");
+const rw1Rep = new ReplayEngine(resolver, TraceParser.parse(rw1Log), {{ mode: "hw" }});
+const accRw1 = rw1Rep.diffRange(1, 2, {{ isolate: false }});
+assert.strictEqual(accRw1.diagnostics.filter(d => d.code === "RW1_ALREADY_LOCKED").length, 2);
+const isoRw1 = rw1Rep.diffRange(1, 2, {{ isolate: true }});
+assert.strictEqual(isoRw1.diagnostics.filter(d => d.code === "RW1_ALREADY_LOCKED").length, 0);
+const isoFinalEvents = rw1Rep.getIsolated(1).finalState.get("top.CTRL").events;
+assert.strictEqual(isoFinalEvents[0].idx, 1);
+assert.strictEqual(isoFinalEvents.length, 2);
+
+// P2-2: MULTI_WRITE_HOTSPOT points to 3rd write (line 3), NOT trailing read (line 4)
+const hotLog = [
+    "W 0x08 0x01", // line 1
+    "W 0x08 0x02", // line 2
+    "W 0x08 0x03", // line 3
+    "R 0x08 0x03", // line 4
+].join("\\n");
+const hotRep = new ReplayEngine(resolver, TraceParser.parse(hotLog), {{ mode: "hw" }});
+const hotDiag = hotRep.diagnostics.find(d => d.code === "MULTI_WRITE_HOTSPOT");
+assert(hotDiag, "Expected MULTI_WRITE_HOTSPOT diagnostic");
+assert.strictEqual(hotDiag.line, 3);
+assert.strictEqual(hotDiag.idx, 2);
+
+// P0-1, P0-2, P1-1, P1-3 static contract checks
+const wbSrc = fs.readFileSync({json.dumps(str(wb_js))}, "utf8");
+assert(wbSrc.includes("ta.oninput = () => {{ ui.rawText = ta.value; recomputeTrace({{ preserveRange: true, collapseInput: false }}); }}"), "ta.oninput must not auto-collapse");
+assert(wbSrc.includes("if (ui.replay) {{"), "setTab must preserve replay when returning to trace");
+const refSrc = fs.readFileSync({json.dumps(str(Path("src/csr_gen/templates/reference.js").resolve()))}, "utf8");
+assert(refSrc.includes("activeReg.lastDeltaBits = [];"), "syncTraceBannerAndReg must clear lastDeltaBits");
+assert(refSrc.includes("suppressEditorHook = true;") && refSrc.includes("refreshBits(true);"), "syncTraceBannerAndReg must guard hook and unconditionally refreshBits(true)");
 console.log("NODE_WB_OK");
 """
     res = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=False)

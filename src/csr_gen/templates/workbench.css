@@ -16,6 +16,10 @@
     border-bottom: none;
 }
 
+.csr-crumb-row + hr {
+    display: none;
+}
+
 .csr-wb-toggle-btn {
     flex-shrink: 0;
     display: inline-flex;
@@ -112,6 +116,9 @@
 
 .csr-sb-badge.is-w { background: var(--accent-soft); color: var(--accent); }
 .csr-sb-badge.is-w.is-hot { background: var(--delta-bg); color: var(--delta-text); border: 1px solid var(--delta-border); }
+.csr-sb-badge.is-r { background: var(--ok-bg); color: var(--ok-text); }
+.csr-sb-badge.is-r.is-hot { background: var(--delta-bg); color: var(--delta-text); border: 1px solid var(--delta-border); }
+.csr-sb-badge.is-delta { background: var(--mod-bg); color: var(--mod-text); }
 .csr-sb-badge.is-pulse { background: var(--mod-bg); color: var(--mod-text); }
 .csr-sb-badge.is-err { background: var(--err-bg); color: var(--err-text); border: 1px solid var(--err-border); }
 .csr-sb-badge.is-rollup { background: var(--bg-hover); color: var(--text-secondary); }

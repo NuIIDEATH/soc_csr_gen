@@ -250,7 +250,7 @@ def _diff_fields(path: str, old_reg: RegNode, new_reg: RegNode, old_top: str, ne
                 )
             )
 
-        for prop_key in ("onwrite", "onread", "singlepulse", "intr", "intr type", "stickybit", "counter", "resetsignal"):
+        for prop_key in ("onwrite", "onread", "singlepulse", "intr", "intr type", "stickybit", "sticky", "counter", "resetsignal"):
             ov = _get_builtin_prop(of, prop_key)
             nv = _get_builtin_prop(nf, prop_key)
             os_v = _format_rdl_prop_val(ov, old_top)
@@ -551,6 +551,18 @@ def _diff_scope(prefix: str, old_node: Node, new_node: Node, old_top: str, new_t
             _diff_doc_props(path, None, oc, nc, items)
             _diff_scope(path, oc, nc, old_top, new_top, items)
         else:
+            if isinstance(oc, RegfileNode) and isinstance(nc, RegfileNode) and oc.external != nc.external:
+                items.append(
+                    DiffItem(
+                        severity="BREAKING",
+                        category="regfile_external_changed",
+                        path=path,
+                        field=None,
+                        old_val=str(oc.external).lower(),
+                        new_val=str(nc.external).lower(),
+                        message=f"'{path}' regfile external flag changed ({oc.external} -> {nc.external}).",
+                    )
+                )
             _diff_doc_props(path, None, oc, nc, items)
             _diff_scope(path, oc, nc, old_top, new_top, items)
 

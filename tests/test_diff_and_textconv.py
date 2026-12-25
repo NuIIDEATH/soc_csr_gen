@@ -350,3 +350,71 @@ addrmap ip_b { reg { field { sw=rw; } b[0:0] = 0; } RB @ 0x0; };
     tc_multi = runner.invoke(main, ["textconv", str(multi_wb)])
     assert tc_multi.exit_code == 0
     assert "Alpha" in tc_multi.output and "Beta" in tc_multi.output
+
+
+def test_final_patch_backend_regressions(tmp_path: Path):
+    import openpyxl
+    from openpyxl.worksheet.dimensions import ColumnDimension
+
+    runner = CliRunner()
+
+    # P2-4: textconv skips grouped hidden column ranges (min=12, max=26, hidden=True)
+    hid_wb_path = tmp_path / "hidden_range.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.cell(1, 1, "VisibleCol")
+    ws.cell(1, 13, "SecretColM")
+    ws.cell(1, 26, "SecretColZ")
+    ws.column_dimensions["L"] = ColumnDimension(ws, min=12, max=26, hidden=True)
+    wb.save(hid_wb_path)
+    tc_hid = runner.invoke(main, ["textconv", str(hid_wb_path)])
+    assert tc_hid.exit_code == 0, tc_hid.output
+    assert "VisibleCol" in tc_hid.output
+    assert "SecretColM" not in tc_hid.output
+    assert "SecretColZ" not in tc_hid.output
+
+    # P2-5: differ catches Regfile external change & field sticky property change as BREAKING
+    rf_v1 = tmp_path / "rf_v1.rdl"
+    rf_v2 = tmp_path / "rf_v2.rdl"
+    rf_v1.write_text(
+        """
+addrmap top {
+    regfile {
+        reg { field { sw=rw; hw=w; sticky; } st[3:0] = 0; } R0 @ 0x0;
+    } RF @ 0x0;
+};
+""",
+        encoding="utf-8",
+    )
+    rf_v2.write_text(
+        """
+addrmap top {
+    external regfile {
+        reg { field { sw=rw; hw=w; } st[3:0] = 0; } R0 @ 0x0;
+    } RF @ 0x0;
+};
+""",
+        encoding="utf-8",
+    )
+    r_rf = runner.invoke(main, ["diff", str(rf_v1), str(rf_v2), "--format", "json", "--fail-on-breaking"])
+    assert r_rf.exit_code == 1, r_rf.output
+    rf_cats = {it["category"] for it in json.loads(r_rf.output)["items"] if it["severity"] == "BREAKING"}
+    assert "regfile_external_changed" in rf_cats
+    assert "field_sticky_changed" in rf_cats
+
+    # P2-6: INTR continuation row suffix count mismatch points to continuation row (row 12), not first row (row 11)
+    intr_xlsx = _write_block(
+        tmp_path / "intr_suf.xlsx",
+        "intr_blk",
+        [
+            ["INTR(raw,en,st)", "0x0", "IRQ", "", "", "", "", "", "", "", ""],
+            ["", "", "", "", "", "", "", "", "", "suffix=RAW,EN", ""],
+            ["", "", "", "ev0", "[0]", "W1C", "0", "", "", "", ""],
+        ],
+    )
+    r_intr = runner.invoke(main, ["lint", str(intr_xlsx), "--diag-format", "json"])
+    assert r_intr.exit_code == 1, r_intr.output
+    diags = json.loads(r_intr.output)["diagnostics"]
+    suf_errs = [d for d in diags if d["code"] == "E104_INTR_INVALID" and "suffix" in d["message"]]
+    assert len(suf_errs) == 1
+    assert suf_errs[0]["loc"]["row"] == 12

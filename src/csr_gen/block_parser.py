@@ -627,10 +627,12 @@ def parse_block_sheet(
                             if bare_k == "suffix":
                                 if op == "unset":
                                     active_node.suffix_list = None
+                                    active_node.cell_locs.pop("prop:suffix", None)
                                 else:
                                     active_node.suffix_list = _parse_intr_suffix(
                                         v, active_node.name, j_loc, bag, j_val
                                     )
+                                    active_node.cell_locs["prop:suffix"] = j_loc
                                 continue
                             active_node.cell_locs[f"prop:{bare_k}"] = j_loc
                             active_node.raw_prop_ops.append((op, k, v))
@@ -1213,13 +1215,15 @@ def parse_block_sheet(
                             raw_value=j_val,
                         )
             suffix_list: list[str] | None = None
+            suffix_loc = None
             intr_suffix_keys = [k for k in list(parsed_j) if (k[4:] if k.startswith("reg:") else k) == "suffix"]
             for sk in intr_suffix_keys:
                 suf_val = parsed_j.pop(sk)
+                suffix_loc = sheet.cell_loc(row_idx, "J", context=f"INTR '{name}'")
                 suffix_list = _parse_intr_suffix(
                     suf_val,
                     name,
-                    sheet.cell_loc(row_idx, "J", context=f"INTR '{name}'"),
+                    suffix_loc,
                     bag,
                     j_val,
                 )
@@ -1279,6 +1283,7 @@ def parse_block_sheet(
                     "offset": sheet.cell_loc(row_idx, "B", context=f"INTR '{name}'"),
                     "regname": sheet.cell_loc(row_idx, "C", context=f"INTR '{name}'"),
                     "props": sheet.cell_loc(row_idx, "J", context=f"INTR '{name}'"),
+                    **({"prop:suffix": suffix_loc} if suffix_loc is not None else {}),
                 },
                 name=name,
                 components=[c.lower() for c in kind_spec.args],

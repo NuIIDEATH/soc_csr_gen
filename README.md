@@ -58,15 +58,16 @@ csr_gen --version    # Show installed version
 
 Both `gen` and `doc` `html` targets produce a single self-contained `html/index.html`. Double-click to browse and search offline, or share as a single file. PeakRDL data, scripts, styles, fonts, and search index are embedded, and LaTeX math (`$...$`) is rendered to native MathML at build time. Register pages include an interactive bit-layout diagram (click a field bar to jump to its row; click a bit cell to toggle `0`/`1`), live value diff tracking, and a **Snippet Copy** selector (`Hex`, `C RMW`, `devmem`, `U-Boot mw.l`, `JTAG mwr`).
 
-Press `T` (or click **Trace** in the sidebar bar) to open the offline **Trace Replay & Static Dump Workbench**:
-- **Trace Replay**: Paste or drop logs (`writel`/`iowrite32`, `devmem`, `mw.l`/`md.l`, UVM RAL, CSV, `#trigger sig`) to step through HW-semantic state changes (`W1C`/`W1P`/`RW1`/`RC`/`RO`/shadow buffers), read-back mismatch checks, per-register event timelines, field blame tags, and snapshot jumps back into the bit-layout viewer.
-- **Static Dump**: Paste `addr: val` or hexdump lines to batch-decode all non-default registers and enum fields.
+Click **Trace** at the top-right of the breadcrumb bar (or press `T`) to open the docked 3-pane **Trace Replay & Static Dump Workbench** on the right (with one-click toggle to a bottom dock and full-page `.log`/`.txt`/`.csv` drag-and-drop):
+- **Persistent Trace Session (`csrTraceSession`)**: Keep the active trace snapshot alive across page navigation with **Follow** / **Pin** modes, live sidebar tree badges (`W` / `R` / `Δ` / `⚡` / `!`) and filters (`All` / `Chg` / `Tch` / `!`), live `Value (A → B)` and `W/R` columns (plus `Changed only` filtering) on **Address map** pages, per-register event timelines, Shadow **Active / Pending** preview pills, and inline field blame tags (`@ #line (Nx)`).
+- **Range Selection & Replay Modes (`[A, B]`)**: Inspect any window `[A, B]` via inline hover `A` pills, toolbar **Pin A**, forward/reverse `Shift+Click`, mouse-dragging on the line-number gutter or 10px timeline scrubber, or typing line numbers into the editable **Range** bar. Switch between **Accum** (cumulative `1..B` diff over `A..B`) and **Isolate** (clean replay from reset on `A..B`), and export pruned replay scripts (`writel` / `devmem` / `mw.l`) or Markdown / JSON diffs.
+- **Static Dump**: Paste `addr: val` or hexdump lines to batch-decode all non-default registers and enum fields, with Markdown / JSON export.
 
 External URLs or remote images referenced inside user descriptions still require network access.
 
 ### Semantic Diff & Git Integration
 
-Compare `.xlsx` (Block or Map) and `.rdl` specs in any combination with `csr_gen diff`. Add `--fail-on-breaking` in CI to block ABI-breaking changes (removed nodes/fields, shifted offsets/bits, changed access/reset/enum values) with exit code `1`.
+Compare `.xlsx` (Block or Map) and `.rdl` specs in any combination with `csr_gen diff`. Add `--fail-on-breaking` in CI to block ABI-breaking changes (removed nodes/fields, shifted offsets/bits, changed access/reset/enum/sticky/external values) with exit code `1`. Useful options include `--top-old` / `--top-new` (select top-level `addrmap` in multi-addrmap `.rdl` files), `-I` (SystemRDL include directories), `--format text|md|json`, and `--diag-format text|json`.
 
 Enable readable `git diff` / `git log -p` for `.xlsx` files:
 

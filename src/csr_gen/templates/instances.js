@@ -165,6 +165,18 @@
             b.textContent = "W" + info.writes;
             wrap.append(b);
         }
+        if (info.reads > 0) {
+            const r = document.createElement("span");
+            r.className = "csr-sb-badge is-r" + (!info.writes && activePath === path ? " is-hot" : "");
+            r.textContent = "R" + info.reads;
+            wrap.append(r);
+        }
+        if (info.changed && !info.writes && !info.pulses) {
+            const d = document.createElement("span");
+            d.className = "csr-sb-badge is-delta";
+            d.textContent = "Δ";
+            wrap.append(d);
+        }
         if (info.pulses > 0) {
             const p = document.createElement("span");
             p.className = "csr-sb-badge is-pulse";
