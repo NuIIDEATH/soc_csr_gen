@@ -240,3 +240,21 @@ def test_p2_syntax_parity_and_fast_eval_edges(tmp_path: Path):
     assert code == 0, bag.format_text(color=False)
     rdl_text = (tmp_path / "out_pw" / "rdl" / "par_wire.rdl").read_text(encoding="utf-8")
     assert "paritycheck = false;" in rdl_text
+
+
+def test_p1_5_resetsignal_oob_index_reports_e302_not_e301(tmp_path: Path):
+    xlsx = _write_block(
+        tmp_path,
+        "rst_oob",
+        [
+            ["REGFILE", "0x0", "RF[2]", "", "", "", "", "", "", "", ""],
+            ["SIGNAL", "", "srst", "", "", "", "", "", "", "activehigh; async", ""],
+            ["REG", "0x0", "R0", "a", "[0]", "RW", "0", "", "", "", ""],
+            ["END_REGFILE", "", "", "", "", "", "", "", "", "", ""],
+            ["REG", "0x20", "TOP_R", "b", "[0]", "RW", "0", "", "", "resetsignal=RF[5].srst", ""],
+        ],
+    )
+    code, bag, _ = run_block_gen(xlsx, tmp_path / "out_oob", targets=["rdl"])
+    assert code == 1
+    assert any(d.code == "E302_BAD_RESET_SIGNAL" for d in bag.errors)
+    assert not any(d.code == "E301_BAD_SHADOW_TRIGGER" for d in bag.errors)

@@ -69,14 +69,17 @@ def _validate_indices(
     tloc: SourceLoc,
     target_loc: SourceLoc,
     bag: DiagnosticBag,
+    *,
+    code: str = "E301_BAD_SHADOW_TRIGGER",
+    label: str = "Shadow 触发源",
 ) -> bool:
     indices = _extract_indices(seg)
     if not indices:
         if dims:
             bag.error(
-                "E301_BAD_SHADOW_TRIGGER",
+                code,
                 tloc,
-                f"Shadow 触发源 '{trig}' 引用数组对象 '{_strip_index(seg)}' 时缺少必需的下标（需要 {len(dims)} 维）。",
+                f"{label} '{trig}' 引用数组对象 '{_strip_index(seg)}' 时缺少必需的下标（需要 {len(dims)} 维）。",
                 raw_value=trig,
                 related_loc=target_loc,
             )
@@ -84,18 +87,18 @@ def _validate_indices(
         return True
     if not dims:
         bag.error(
-            "E301_BAD_SHADOW_TRIGGER",
+            code,
             tloc,
-            f"Shadow 触发源 '{trig}' 对标量对象 '{_strip_index(seg)}' 使用了数组下标。",
+            f"{label} '{trig}' 对标量对象 '{_strip_index(seg)}' 使用了数组下标。",
             raw_value=trig,
             related_loc=target_loc,
         )
         return False
     if len(indices) != len(dims):
         bag.error(
-            "E301_BAD_SHADOW_TRIGGER",
+            code,
             tloc,
-            f"Shadow 触发源 '{trig}' 下标维数 ({len(indices)}) 与目标 '{_strip_index(seg)}' 维数 ({len(dims)}) 不匹配。",
+            f"{label} '{trig}' 下标维数 ({len(indices)}) 与目标 '{_strip_index(seg)}' 维数 ({len(dims)}) 不匹配。",
             raw_value=trig,
             related_loc=target_loc,
         )
@@ -105,18 +108,18 @@ def _validate_indices(
             idx_v = int(idx_s, 0)
         except ValueError:
             bag.error(
-                "E301_BAD_SHADOW_TRIGGER",
+                code,
                 tloc,
-                f"Shadow 触发源 '{trig}' 的下标 '[{idx_s}]' 不是合法整数。",
+                f"{label} '{trig}' 的下标 '[{idx_s}]' 不是合法整数。",
                 raw_value=trig,
                 related_loc=target_loc,
             )
             return False
         if idx_v < 0 or idx_v >= dim:
             bag.error(
-                "E301_BAD_SHADOW_TRIGGER",
+                code,
                 tloc,
-                f"Shadow 触发源 '{trig}' 的下标 [{idx_v}] 超出目标维度 [0..{dim - 1}]。",
+                f"{label} '{trig}' 的下标 [{idx_v}] 超出目标维度 [0..{dim - 1}]。",
                 raw_value=trig,
                 related_loc=target_loc,
             )
@@ -964,13 +967,34 @@ def _validate_scope(
             )
             if isinstance(rst_sig, str) and rst_sig:
                 resolved_sig: SignalNode | None = all_signals.get(rst_sig)
-                if resolved_sig is None and "." in rst_sig:
+                if resolved_sig is None and "." not in rst_sig:
+                    base_rst = _strip_index(rst_sig)
+                    if base_rst in all_signals:
+                        resolved_sig = all_signals[base_rst]
+                        _validate_indices(
+                            rst_sig,
+                            [],
+                            rst_sig,
+                            fn.cell_locs.get("props", fn.loc),
+                            resolved_sig.loc,
+                            bag,
+                            code="E302_BAD_RESET_SIGNAL",
+                            label="resetsignal",
+                        )
+                elif resolved_sig is None and "." in rst_sig:
                     raw_sig_parts = rst_sig.split(".")
                     sig_parts = [_strip_index(p) for p in raw_sig_parts]
                     if sig_parts[0] in all_regfiles:
                         cur_rf = all_regfiles[sig_parts[0]]
                         _validate_indices(
-                            raw_sig_parts[0], cur_rf.array_dims, rst_sig, fn.cell_locs.get("props", fn.loc), cur_rf.loc, bag
+                            raw_sig_parts[0],
+                            cur_rf.array_dims,
+                            rst_sig,
+                            fn.cell_locs.get("props", fn.loc),
+                            cur_rf.loc,
+                            bag,
+                            code="E302_BAD_RESET_SIGNAL",
+                            label="resetsignal",
                         )
                         cur_children = cur_rf.children
                         for raw_seg, seg in zip(raw_sig_parts[1:-1], sig_parts[1:-1], strict=True):
@@ -979,7 +1003,14 @@ def _validate_scope(
                                 cur_children = []
                                 break
                             _validate_indices(
-                                raw_seg, nxt_rf.array_dims, rst_sig, fn.cell_locs.get("props", fn.loc), nxt_rf.loc, bag
+                                raw_seg,
+                                nxt_rf.array_dims,
+                                rst_sig,
+                                fn.cell_locs.get("props", fn.loc),
+                                nxt_rf.loc,
+                                bag,
+                                code="E302_BAD_RESET_SIGNAL",
+                                label="resetsignal",
                             )
                             cur_children = nxt_rf.children
                         resolved_sig = next(
@@ -988,7 +1019,14 @@ def _validate_scope(
                         )
                         if resolved_sig is not None:
                             _validate_indices(
-                                raw_sig_parts[-1], [], rst_sig, fn.cell_locs.get("props", fn.loc), resolved_sig.loc, bag
+                                raw_sig_parts[-1],
+                                [],
+                                rst_sig,
+                                fn.cell_locs.get("props", fn.loc),
+                                resolved_sig.loc,
+                                bag,
+                                code="E302_BAD_RESET_SIGNAL",
+                                label="resetsignal",
                             )
                 if resolved_sig is None:
                     bag.error(

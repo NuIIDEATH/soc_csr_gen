@@ -344,7 +344,7 @@ def _expand_intr(
     if ig.stride is not None and ig.stride < eff_reg_bytes:
         bag.error(
             "E202_STRIDE_TOO_SMALL",
-            ig.cell_locs.get("props", ig.loc),
+            ig.cell_locs.get("prop:stride", ig.cell_locs.get("props", ig.loc)),
             f"INTR '{ig.name}' 自定义 stride (0x{ig.stride:X}) 小于单寄存器字节大小 (0x{eff_reg_bytes:X})。",
             hint=f"请将 stride 调整为 >= 0x{eff_reg_bytes:X}。",
         )
@@ -353,7 +353,7 @@ def _expand_intr(
     if ig.stride is not None and ig.stride % eff_aw_bytes != 0:
         bag.error(
             "E204_OFFSET_UNALIGNED",
-            ig.cell_locs.get("props", ig.loc),
+            ig.cell_locs.get("prop:stride", ig.cell_locs.get("props", ig.loc)),
             f"INTR '{ig.name}' 自定义 stride (0x{ig.stride:X}) 未按 accesswidth/8 ({eff_aw_bytes}B) 对齐。",
             raw_value=f"0x{ig.stride:X}",
         )

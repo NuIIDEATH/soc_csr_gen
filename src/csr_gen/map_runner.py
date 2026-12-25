@@ -97,12 +97,13 @@ def _safe_rdl_path(rdl_dir: Path, module_name: str) -> Path | None:
 class _MapCompiler:
     """Compile in traversal order and record exactly the units used for export."""
 
-    def __init__(self, bag: DiagnosticBag, source_map: SourceMap):
+    def __init__(self, bag: DiagnosticBag, source_map: SourceMap, include_dirs: list[Path] | None = None):
         self.bag = bag
         self.rdlc = make_compiler(bag, source_map)
         self.units: list[_PreparedSubmap] = []
         self.definitions: dict[Path, list[str]] = {}
         self.ral_types: set[tuple[Path, str]] = set()
+        self.extra_include_dirs: list[str] = [str(d.resolve()) for d in (include_dirs or [])]
 
     def compile(self, prep: _PreparedSubmap) -> list[str]:
         if prep.cleaned_xml_path is not None:
@@ -129,7 +130,7 @@ class _MapCompiler:
             self.ral_types.add(key)
 
         before = set(self.rdlc.root.comp_defs)
-        info = self.rdlc.compile_file(str(path), incl_search_paths=[str(prep.source_path.parent)])
+        info = self.rdlc.compile_file(str(path), incl_search_paths=[str(prep.source_path.parent), *self.extra_include_dirs])
         names = [
             name for name, comp in self.rdlc.root.comp_defs.items() if name not in before and isinstance(comp, Addrmap)
         ]
@@ -140,12 +141,12 @@ class _MapCompiler:
         return names
 
 
-def _probe_rdl_addrmaps(src_path: Path) -> list[str] | None:
+def _probe_rdl_addrmaps(src_path: Path, extra_include_dirs: list[str] | None = None) -> list[str] | None:
     """Compile an external .rdl in an isolated compiler to list its top-level Addrmap names without mutating main compiler."""
     tmp_bag = DiagnosticBag()
     tmp_rdlc = make_compiler(tmp_bag, SourceMap())
     try:
-        tmp_rdlc.compile_file(str(src_path), incl_search_paths=[str(src_path.parent)])
+        tmp_rdlc.compile_file(str(src_path), incl_search_paths=[str(src_path.parent), *(extra_include_dirs or [])])
     except Exception:
         return None
     return [name for name, comp in tmp_rdlc.root.comp_defs.items() if isinstance(comp, Addrmap)]
@@ -398,7 +399,7 @@ def _build_map_tree(
                     continue
                 source_map.register_file(src_candidate, rdl_text, import_chain=child_chain)
                 # M-M4: Probe external RDL definitions before main compile so duplicate addrmaps report E003 (exit 1)
-                probed = _probe_rdl_addrmaps(src_candidate)
+                probed = _probe_rdl_addrmaps(src_candidate, compiler.extra_include_dirs)
                 if probed is not None:
                     dup_err = False
                     for def_n in probed:
@@ -852,6 +853,7 @@ def _run_map_core(
     access_map_path: str | Path | None,
     cache_dir: Path,
     sheet_name: str | None = None,
+    include_dirs: list[Path] | None = None,
 ) -> tuple[int, DiagnosticBag, _MapContext | None, Any, list[dict[str, str]], list[_PreparedSubmap]]:
     bag = DiagnosticBag()
     try:
@@ -865,7 +867,7 @@ def _run_map_core(
 
     source_map = SourceMap()
     prepared_cache: dict[tuple[str, str, str | None], _PreparedSubmap] = {}
-    compiler = _MapCompiler(bag, source_map)
+    compiler = _MapCompiler(bag, source_map, include_dirs=include_dirs)
     compile_order = compiler.units
     module_owners: dict[str, tuple[Path, SourceLoc]] = {}
     env_missing_pyslang: list[bool] = []
@@ -921,7 +923,7 @@ def _run_map_core(
         return 1, bag, None, None, [], compile_order
 
     try:
-        rdlc.compile_file(str(root_ctx.rdl_path), incl_search_paths=[str(root_ctx.map_path.parent)])
+        rdlc.compile_file(str(root_ctx.rdl_path), incl_search_paths=[str(root_ctx.map_path.parent), *compiler.extra_include_dirs])
         root = rdlc.elaborate(top_def_name=root_ctx.map_ir.name)
     except RDLCompileError:
         return 2, bag, None, None, [], compile_order

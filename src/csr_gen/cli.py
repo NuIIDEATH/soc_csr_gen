@@ -400,3 +400,79 @@ def cmd_from_rdl(
             f"OK: {summary['module']} ({summary['type']}, {summary['rows']} rows) -> {summary['output']}"
         )
     sys.exit(code)
+
+
+@main.command("diff")
+@click.argument("old_file", type=click.Path(path_type=Path))
+@click.argument("new_file", type=click.Path(path_type=Path))
+@click.option("--format", "out_format", type=click.Choice(["text", "md", "json"]), default="text", help="Diff 输出格式")
+@click.option("--fail-on-breaking", is_flag=True, help="存在 BREAKING 变更时返回退出码 1")
+@click.option("--sheet-old", default=None, help="旧表工作表名称")
+@click.option("--sheet-new", default=None, help="新表工作表名称")
+@click.option("--top-old", default=None, help="旧 RDL 多 addrmap 时指定顶层名称")
+@click.option("--top-new", default=None, help="新 RDL 多 addrmap 时指定顶层名称")
+@click.option("-D", "defines", multiple=True, help="传递给 Map 内 RAL 解析器的宏定义 MACRO=VAL")
+@click.option("-I", "include_dirs", multiple=True, type=click.Path(path_type=Path), help="额外 SystemRDL include 目录")
+@click.option("--access-map", type=click.Path(path_type=Path), default=None, help="自定义 access_map.yaml 覆写")
+@click.option("--diag-format", type=click.Choice(["text", "json"]), default="text", help="诊断输出格式")
+def cmd_diff(
+    old_file: Path,
+    new_file: Path,
+    out_format: str,
+    fail_on_breaking: bool,
+    sheet_old: str | None,
+    sheet_new: str | None,
+    top_old: str | None,
+    top_new: str | None,
+    defines: tuple[str, ...],
+    include_dirs: tuple[Path, ...],
+    access_map: Path | None,
+    diag_format: str,
+) -> None:
+    """语义 ABI 变更对比（支持 .xlsx / .rdl 跨格式两两比对）。"""
+    if not old_file.is_file():
+        _missing_file_exit(old_file, diag_format)
+    if not new_file.is_file():
+        _missing_file_exit(new_file, diag_format)
+
+    from .differ import diff_specs, format_diff_json, format_diff_md, format_diff_text
+
+    code, bag, items = diff_specs(
+        old_file,
+        new_file,
+        sheet_old=sheet_old,
+        sheet_new=sheet_new,
+        top_old=top_old,
+        top_new=top_new,
+        defines=list(defines),
+        access_map_path=access_map,
+        include_dirs=list(include_dirs),
+    )
+    if code != 0:
+        _emit_diags(bag, diag_format)
+        sys.exit(code)
+
+    if out_format == "json":
+        click.echo(format_diff_json(items))
+    elif out_format == "md":
+        click.echo(format_diff_md(items), nl=False)
+    else:
+        click.echo(format_diff_text(items))
+
+    if fail_on_breaking and any(it.severity == "BREAKING" for it in items):
+        sys.exit(1)
+
+
+@main.command("textconv")
+@click.argument("xlsx_file", type=click.Path(path_type=Path))
+@click.option("--sheet", "sheet_name", default=None, help="显式指定工作表名称")
+def cmd_textconv(xlsx_file: Path, sheet_name: str | None) -> None:
+    """将 .xlsx 渲染为确定性纯文本快照，供 Git diff textconv 使用。"""
+    from .textconv import format_xlsx_textconv
+
+    try:
+        text = format_xlsx_textconv(xlsx_file, sheet_name=sheet_name)
+    except Exception as exc:
+        click.echo(f"ERROR: {exc}", err=True)
+        sys.exit(3)
+    click.echo(text, nl=False)

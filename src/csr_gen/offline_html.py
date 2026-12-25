@@ -12,7 +12,8 @@ from importlib.metadata import distribution
 from pathlib import Path
 
 from peakrdl_html import HTMLExporter
-from systemrdl.node import MemNode, Node, RegfileNode, RegNode, RootNode
+from systemrdl.node import MemNode, Node, RegfileNode, RegNode, RootNode, SignalNode
+from systemrdl.rdltypes import PropertyReference
 
 # Serve the exported content from memory. Only replace PeakRDL's three loaders,
 # leaving browser fetch and ordinary hyperlinks alone.
@@ -25,6 +26,17 @@ async function csrReadAsset(path) {
     return new Response(csrAssets[key]);
 }
 """
+
+
+def _rel_prop_path(val: Node | PropertyReference, root_prefix: str) -> str:
+    if isinstance(val, PropertyReference):
+        node_path = val.node.get_path(array_suffix="[]")
+        raw = f"{node_path}->{val.name}"
+    else:
+        raw = val.get_path(array_suffix="[]")
+    if root_prefix and raw.startswith(root_prefix + "."):
+        return raw[len(root_prefix) + 1 :]
+    return raw
 
 
 class _InstanceExporter(HTMLExporter):
@@ -42,13 +54,61 @@ class _InstanceExporter(HTMLExporter):
                     entry["summary"] = stripped
                     break
         if isinstance(node, RegNode):
-            entry["regwidth"] = node.get_property("regwidth")
-            reset_by_name = {
-                f.inst_name: isinstance(f.get_property("reset"), int)
-                for f in node.fields(skip_not_present=self.skip_not_present)
-            }
+            rw = node.get_property("regwidth")
+            entry["regwidth"] = rw
+            aw = node.get_property("accesswidth")
+            if aw is not None and aw != rw:
+                entry["aw"] = aw
+            root_prefix = ""
+            top_node = node.parent
+            while top_node is not None and top_node.parent is not None and not isinstance(top_node.parent, RootNode):
+                top_node = top_node.parent
+            if top_node is not None:
+                root_prefix = top_node.get_path(array_suffix="[]")
+            if node.external:
+                entry["ext"] = True
+            if node.get_property("buffer_writes", default=False):
+                wt = node.get_property("wbuffer_trigger", default=None)
+                entry["bw"] = _rel_prop_path(wt, root_prefix) if isinstance(wt, (Node, PropertyReference)) else True
+                if isinstance(wt, SignalNode):
+                    entry["bwSig"] = True
+            if node.get_property("buffer_reads", default=False):
+                rt = node.get_property("rbuffer_trigger", default=None)
+                entry["br"] = _rel_prop_path(rt, root_prefix) if isinstance(rt, (Node, PropertyReference)) else True
+
+            fields_by_name = {f.inst_name: f for f in node.fields(skip_not_present=self.skip_not_present)}
             for ral_field in entry.get("fields", []):
-                ral_field["hasReset"] = reset_by_name.get(ral_field["name"], False)
+                f = fields_by_name.get(ral_field["name"])
+                if f is None:
+                    ral_field["hasReset"] = False
+                    continue
+                ral_field["hasReset"] = isinstance(f.get_property("reset"), int)
+                sw_p = f.get_property("sw")
+                if sw_p is not None and sw_p.name != "rw":
+                    ral_field["sw"] = sw_p.name
+                hw_p = f.get_property("hw")
+                if hw_p is not None:
+                    ral_field["hw"] = hw_p.name
+                ow_p = f.get_property("onwrite", default=None)
+                if ow_p is not None:
+                    ral_field["ow"] = ow_p.name
+                or_p = f.get_property("onread", default=None)
+                if or_p is not None:
+                    ral_field["or"] = or_p.name
+                if f.get_property("singlepulse", default=False):
+                    ral_field["sp"] = True
+                if (
+                    (hw_p is not None and hw_p.name in ("w", "rw"))
+                    or f.get_property("next", default=None) is not None
+                    or any(
+                        bool(f.get_property(p, default=False))
+                        for p in ("we", "wel", "hwset", "hwclr", "counter", "intr")
+                    )
+                ):
+                    ral_field["hwm"] = True
+                enc = f.get_property("encode", default=None)
+                if enc is not None:
+                    ral_field["enum"] = {str(m.value): m.name for m in enc}
         if isinstance(node, RegfileNode):
             entry["regfile"] = True
             for child_id, child in children.items():
@@ -146,12 +206,16 @@ def _bundle(site: Path) -> str:
     templates = Path(__file__).parent / "templates"
     instances = (templates / "instances.js").read_text(encoding="utf-8")
     theme = (templates / "reference.css").read_text(encoding="utf-8")
+    wb_css = (templates / "workbench.css").read_text(encoding="utf-8")
     view = (templates / "reference.js").read_text(encoding="utf-8")
+    wb_js = re.sub(r"(?i)</script", lambda m: r"<\/" + m[0][2:], (templates / "workbench.js").read_text(encoding="utf-8"))
     embedded = f"""<style>{theme}</style>
+    <style>{wb_css}</style>
     <script>const csrAssets = {payload};
     {_READER}
     {instances}
-    {view}</script>"""
+    {view}
+    {wb_js}</script>"""
     return index.replace("</head>", embedded + "\n</head>", 1).replace(
         "</body>", f"<pre hidden>{html.escape(notices)}</pre>\n</body>", 1
     )

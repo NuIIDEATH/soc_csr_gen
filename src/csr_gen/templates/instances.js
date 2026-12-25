@@ -39,6 +39,11 @@
 
     // Leave the original lazy sidebar in place for very large address spaces.
     const tree = new Map();
+    let fullTreeReady = false;
+    let savedLazyNodes = null;
+    let savedLazySidebarFns = null;
+    let sparseActive = false;
+
     function branch(ids, parent, base, depth = 0) {
         const container = document.createElement("div");
         container.className = "node-children";
@@ -125,6 +130,208 @@
             Sidebar.expand_to_id(CurrentID);
             Sidebar.select_node(CurrentID);
         }
+        fullTreeReady = true;
+    };
+
+    function _matchesFilter(info, filterMode) {
+        if (!info) return false;
+        if (filterMode === "changed") return Boolean(info.changed);
+        if (filterMode === "touched") return Boolean(info.writes || info.reads || info.pulses || info.changed);
+        if (filterMode === "issues") return Boolean(info.hasError);
+        return true;
+    }
+
+    function _makeBadge(info, isParent, activePath, path) {
+        const wrap = document.createElement("span");
+        wrap.className = "csr-sb-badges";
+        if (isParent) {
+            if (info.childChanged > 0) {
+                const b = document.createElement("span");
+                b.className = "csr-sb-badge is-rollup";
+                b.textContent = "· " + info.childChanged;
+                wrap.append(b);
+            }
+            if (info.hasError) {
+                const e = document.createElement("span");
+                e.className = "csr-sb-badge is-err";
+                e.textContent = "!";
+                wrap.append(e);
+            }
+            return wrap.childNodes.length ? wrap : null;
+        }
+        if (info.writes > 0) {
+            const b = document.createElement("span");
+            b.className = "csr-sb-badge is-w" + (activePath === path ? " is-hot" : "");
+            b.textContent = "W" + info.writes;
+            wrap.append(b);
+        }
+        if (info.pulses > 0) {
+            const p = document.createElement("span");
+            p.className = "csr-sb-badge is-pulse";
+            p.textContent = "⚡" + info.pulses;
+            wrap.append(p);
+        }
+        if (info.hasError) {
+            const e = document.createElement("span");
+            e.className = "csr-sb-badge is-err";
+            e.textContent = "!";
+            wrap.append(e);
+        }
+        return wrap.childNodes.length ? wrap : null;
+    }
+
+    function _exitSparseTree() {
+        if (!sparseActive) return;
+        const sbTree = document.getElementById("_SBTree");
+        if (sbTree && savedLazyNodes) sbTree.replaceChildren(...savedLazyNodes);
+        if (savedLazySidebarFns) {
+            Sidebar.expand_to_id = savedLazySidebarFns.expand_to_id;
+            Sidebar.select_node = savedLazySidebarFns.select_node;
+            Sidebar.scroll_into_view = savedLazySidebarFns.scroll_into_view;
+            Sidebar.collapse_all = savedLazySidebarFns.collapse_all;
+            savedLazySidebarFns = null;
+        }
+        sparseActive = false;
+        if (typeof CurrentID === "number") {
+            try {
+                Sidebar.expand_to_id?.(CurrentID);
+                Sidebar.select_node?.(CurrentID);
+            } catch (_) {}
+        }
+    }
+
+    function _buildSparseTree(summaryMap, filterMode, activePath) {
+        const sbTree = document.getElementById("_SBTree");
+        if (!sbTree) return;
+        if (!sparseActive) {
+            savedLazyNodes = Array.from(sbTree.childNodes);
+            savedLazySidebarFns = {
+                expand_to_id: Sidebar.expand_to_id,
+                select_node: Sidebar.select_node,
+                scroll_into_view: Sidebar.scroll_into_view,
+                collapse_all: Sidebar.collapse_all,
+            };
+            Sidebar.expand_to_id = () => {};
+            Sidebar.collapse_all = () => {};
+            Sidebar.select_node = id => {
+                const targetPath = RAL.get_path(id);
+                for (const child of sbTree.children) {
+                    child.classList.toggle("selected", child.dataset?.path === targetPath);
+                }
+            };
+            Sidebar.scroll_into_view = id => {
+                const targetPath = RAL.get_path(id);
+                for (const child of sbTree.children) {
+                    if (child.dataset?.path === targetPath) {
+                        child.scrollIntoView({block: "nearest"});
+                        break;
+                    }
+                }
+            };
+            sparseActive = true;
+        }
+        const matched = [];
+        for (const [path, info] of summaryMap.entries()) {
+            if (_matchesFilter(info, filterMode)) matched.push([path, info]);
+        }
+        sbTree.replaceChildren();
+        if (!matched.length) {
+            const empty = document.createElement("div");
+            empty.className = "csr-sb-empty";
+            empty.textContent = "No matching registers in window.";
+            sbTree.append(empty);
+            return;
+        }
+        // Build hierarchical sparse tree grouped by ancestor path
+        const groups = new Map();
+        for (const [path, info] of matched) {
+            const parts = path.split(".");
+            const parentKey = parts.length > 1 ? parts.slice(0, -1).join(".") : "";
+            if (!groups.has(parentKey)) groups.set(parentKey, []);
+            groups.get(parentKey).push([path, parts[parts.length - 1], info]);
+        }
+        const curPath = typeof CurrentID === "number" ? RAL.get_path(CurrentID) : null;
+        for (const [parentKey, items] of groups.entries()) {
+            if (parentKey) {
+                const hdr = document.createElement("div");
+                hdr.className = "node csr-sparse-group";
+                hdr.textContent = `${parentKey} · ${items.length}`;
+                sbTree.append(hdr);
+            }
+            for (const [path, leafName, info] of items) {
+                const row = document.createElement("div");
+                row.className = "node leaf" + (curPath === path ? " selected" : "");
+                row.dataset.depth = parentKey ? "1" : "0";
+                row.dataset.path = path;
+                const a = link(path, "");
+                a.className = "node-link";
+                const lbl = document.createElement("span");
+                lbl.className = "csr-node-name";
+                lbl.textContent = leafName;
+                a.append(lbl);
+                const badge = _makeBadge(info, false, activePath, path);
+                if (badge) a.append(badge);
+                row.append(a);
+                sbTree.append(row);
+            }
+        }
+    }
+
+    window.csrSidebar = {
+        isFullTree: () => fullTreeReady,
+        updateAnnotations(summaryMap, filterMode = "all", activePath = null) {
+            if (!fullTreeReady) {
+                if (filterMode === "all") {
+                    _exitSparseTree();
+                } else {
+                    _buildSparseTree(summaryMap, filterMode, activePath);
+                }
+                return;
+            }
+            // Compute parent rollups
+            const parentRollup = new Map();
+            const visiblePaths = new Set();
+            for (const [path, info] of summaryMap.entries()) {
+                const matched = _matchesFilter(info, filterMode);
+                const parts = path.split(".");
+                for (let i = 1; i < parts.length; i++) {
+                    const anc = parts.slice(0, i).join(".");
+                    const cur = parentRollup.get(anc) || { childChanged: 0, hasError: false };
+                    if (info.changed) cur.childChanged++;
+                    if (info.hasError) cur.hasError = true;
+                    parentRollup.set(anc, cur);
+                    if (matched) visiblePaths.add(anc);
+                }
+                if (matched) visiblePaths.add(path);
+            }
+
+            for (const [path, row] of tree.entries()) {
+                row.querySelector(".csr-sb-badges")?.remove();
+                const isLeaf = row.classList.contains("leaf");
+                const info = isLeaf ? summaryMap.get(path) : parentRollup.get(path);
+                if (info) {
+                    const badge = _makeBadge(info, !isLeaf, activePath, path);
+                    if (badge) row.querySelector("a.node-link")?.append(badge);
+                }
+                if (filterMode === "all") {
+                    row.hidden = false;
+                } else {
+                    const show = visiblePaths.has(path);
+                    row.hidden = !show;
+                    if (show && !isLeaf) row.setOpen?.(true);
+                }
+            }
+        },
+        clear() {
+            if (!fullTreeReady) {
+                _exitSparseTree();
+                return;
+            }
+            for (const row of tree.values()) {
+                row.querySelector(".csr-sb-badges")?.remove();
+                row.hidden = false;
+            }
+        },
     };
 
     // Retain reserved gaps and the original display names in the Contents table.

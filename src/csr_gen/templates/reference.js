@@ -82,8 +82,310 @@
         return ranges.join(", ");
     }
 
-    // Active register state for the currently displayed register page.
+    // Active register & address table state for live Trace Session v2 binding.
     let activeReg = null;
+    let activeAddrTable = null;
+    let previewPending = false;
+    let addrChangedOnly = false;
+
+    window.csrRefreshTraceView = function csrRefreshTraceView() {
+        syncTraceBannerAndReg();
+        syncTraceAddressTable();
+    };
+
+    window.csrApplySnapshot = function csrApplySnapshot() {
+        syncTraceBannerAndReg();
+    };
+
+    window.csrClearSnapshot = function csrClearSnapshot() {
+        previewPending = false;
+        addrChangedOnly = false;
+        document.querySelector(".csr-snap-banner")?.remove();
+        document.querySelector(".csr-shadow-toggle")?.remove();
+        document.querySelectorAll(".csr-field-blame-pill").forEach(n => n.remove());
+        if (activeReg) {
+            activeReg.lastVal = null;
+            activeReg.lastDeltaBits = [];
+            if (typeof init_reg_value === "function") {
+                init_reg_value();
+            } else {
+                const editor = byId("_RegValueTester");
+                if (editor) {
+                    editor.value = "0x" + activeReg.resetVal.toString(16).toUpperCase();
+                    editor.classList.remove("invalid");
+                }
+            }
+            refreshBits(false);
+        }
+        syncTraceAddressTable();
+    };
+
+    function formatSnippet(fmt, regNode, width, valueBigInt) {
+        const absText = byId("_AbsAddr")?.firstChild?.textContent?.trim() || "0x0";
+        const absVal = (() => { try { return parseBigInt(absText); } catch (_) { return 0n; } })();
+        const hexNibbles = Math.max(1, Math.ceil(width / 4));
+        const valHex = "0x" + valueBigInt.toString(16).toUpperCase().padStart(hexNibbles, "0");
+        const addrHex = "0x" + absVal.toString(16).toUpperCase().padStart(8, "0");
+        if (fmt === "devmem") return `devmem ${addrHex} ${width} ${valHex}`;
+        if (fmt === "mwl") {
+            const mwSuf = width <= 8 ? "b" : width <= 16 ? "w" : width <= 32 ? "l" : "q";
+            return `mw.${mwSuf} ${addrHex} ${valHex}`;
+        }
+        if (fmt === "mwr") return `mwr ${addrHex} ${valHex}`;
+        if (fmt === "crmw") {
+            const rdFn = width <= 8 ? "readb" : width <= 16 ? "readw" : width <= 32 ? "readl" : "readq";
+            const wrFn = width <= 8 ? "writeb" : width <= 16 ? "writew" : width <= 32 ? "writel" : "writeq";
+            const suf = width > 32 ? "ULL" : "U";
+            let mask = 0n;
+            const terms = [];
+            for (const f of regNode.fields || []) {
+                const lo = Math.min(f.msb, f.lsb);
+                const hi = Math.max(f.msb, f.lsb);
+                const fw = hi - lo + 1;
+                const fLocal = (1n << BigInt(fw)) - 1n;
+                const fMask = fLocal << BigInt(lo);
+                const fv = (valueBigInt >> BigInt(lo)) & fLocal;
+                const fr = (f.hasReset && f.reset !== undefined) ? (BigInt(f.reset) & fLocal) : 0n;
+                if (fv !== fr) {
+                    mask |= fMask;
+                    terms.push(`(0x${fv.toString(16).toUpperCase()}${suf} << ${lo})`);
+                }
+            }
+            if (!mask) return `${wrFn}(${valHex}${suf}, BASE + ${addrHex});`;
+            return `val = (${rdFn}(BASE + ${addrHex}) & ~0x${mask.toString(16).toUpperCase()}${suf}) | ${terms.join(" | ")};\n${wrFn}(val, BASE + ${addrHex});`;
+        }
+        return valHex;
+    }
+
+    function syncTraceBannerAndReg() {
+        document.querySelector(".csr-snap-banner")?.remove();
+        document.querySelector(".csr-shadow-toggle")?.remove();
+        document.querySelectorAll(".csr-field-blame-pill").forEach(n => n.remove());
+
+        const session = window.csrTraceSession;
+        const title = byId("_Content.name");
+        if (!session || !session.active || !title || typeof CurrentID !== "number") return;
+
+        const curPath = RAL.get_path(CurrentID);
+        const regView = activeReg && typeof session.getRegView === "function" ? session.getRegView(curPath) : null;
+
+        // Top trace session banner
+        const banner = el("div", "csr-snap-banner");
+        const winLabel = session.source === "dump"
+            ? "Static Dump Active"
+            : session.atBaseline
+                ? (session.windowA !== null ? `Trace Active · Baseline (before #${session.windowALine})` : "Trace Active · Baseline (Reset)")
+                : session.windowA !== null
+                    ? `Trace Active · #${session.windowALine} → #${session.windowBLine}${session.isolate ? " (Isolate)" : ""}`
+                    : session.windowBLine
+                        ? `Trace Active · #${session.windowBLine}`
+                        : "Trace Active";
+        banner.append(el("strong", "", winLabel));
+
+        if (activeReg) {
+            const allEvts = regView?.allEvents || regView?.events || [];
+            if (allEvts.length) {
+                const pills = el("div", "csr-snap-pills");
+                const atBase = Boolean(session.atBaseline || !regView || regView.activeEventIdx < 0);
+                const bPill = el("button", "csr-snap-pill" + (atBase ? " is-active" : ""), "Baseline");
+                bPill.type = "button";
+                bPill.onclick = () => session.jumpToBaseline?.();
+                pills.append(bPill);
+                allEvts.slice(-12).forEach(ev => {
+                    const isAct = !atBase && ev.idx === regView.activeEventIdx;
+                    const p = el("button", "csr-snap-pill" + (isAct ? " is-active" : ""), "#" + ev.line);
+                    p.type = "button";
+                    p.onclick = () => session.jumpToLine(ev.idx);
+                    pills.append(p);
+                });
+                banner.append(pills);
+
+                const curRef = atBase ? -1 : session.windowB;
+                const prevEvt = [...allEvts].reverse().find(e => e.idx < curRef);
+                const nextEvt = allEvts.find(e => e.idx > curRef);
+                const prevBtn = el("button", "csr-wb-btn", "◀ Prev");
+                prevBtn.type = "button"; prevBtn.disabled = !prevEvt;
+                prevBtn.onclick = () => prevEvt && session.jumpToLine(prevEvt.idx);
+                const nextBtn = el("button", "csr-wb-btn", "Next ▶");
+                nextBtn.type = "button"; nextBtn.disabled = !nextEvt;
+                nextBtn.onclick = () => nextEvt && session.jumpToLine(nextEvt.idx);
+                banner.append(prevBtn, nextBtn);
+            } else {
+                banner.append(el("span", "csr-status-chip is-clean", "Untouched in window (at baseline)"));
+            }
+
+            const modes = ["baseline", "reset", "prev"];
+            const modeLabels = { baseline: session.windowA !== null ? "vs A" : "vs Reset", reset: "vs Reset", prev: "vs Prev" };
+            const cmpBtn = el("button", "csr-wb-btn", "Compare: " + (modeLabels[session.compareMode] || "vs A"));
+            cmpBtn.type = "button";
+            cmpBtn.onclick = () => {
+                const nextMode = modes[(modes.indexOf(session.compareMode) + 1) % modes.length];
+                session.setCompareMode?.(nextMode);
+            };
+            banner.append(cmpBtn);
+        }
+
+        const pinBtn = el("button", "csr-wb-btn" + (session.followMode === "pin" ? " is-primary" : ""), session.followMode === "pin" ? "📌 Pinned" : "📌 Pin");
+        pinBtn.type = "button";
+        pinBtn.onclick = () => session.setFollowMode?.(session.followMode === "pin" ? "follow" : "pin");
+        banner.append(pinBtn);
+
+        const exitBtn = el("button", "csr-wb-btn", "Exit Trace");
+        exitBtn.type = "button";
+        exitBtn.onclick = () => session.exit?.();
+        banner.append(exitBtn);
+        title.before(banner);
+
+        if (!activeReg) return;
+
+        // Shadow dual-state preview pill (Active vs Pending)
+        if (regView?.pendingDirty) {
+            const titleGroup = document.querySelector(".csr-layout-title-group");
+            if (titleGroup) {
+                const shWrap = el("div", "csr-shadow-toggle");
+                const bAct = el("button", "csr-snap-pill" + (!previewPending ? " is-active" : ""), `Active: ${regView.activeHex}`);
+                bAct.type = "button";
+                bAct.onclick = () => { previewPending = false; syncTraceBannerAndReg(); };
+                const bPend = el("button", "csr-snap-pill" + (previewPending ? " is-active" : ""), `Pending: ${regView.pendingHex} ⏳`);
+                bPend.type = "button";
+                bPend.onclick = () => { previewPending = true; syncTraceBannerAndReg(); };
+                shWrap.append(bAct, bPend);
+                titleGroup.append(shWrap);
+            }
+        } else {
+            previewPending = false;
+        }
+
+        // Apply active/pending value & baseline diff without mutating PeakRDL's persisted RegValueRegistery
+        const editor = byId("_RegValueTester");
+        if (editor) {
+            const digits = Math.max(1, Math.ceil(activeReg.width / 4));
+            const rstHex = "0x" + activeReg.resetVal.toString(16).toUpperCase().padStart(digits, "0");
+            const targetHex = regView
+                ? ((regView.pendingDirty && previewPending) ? regView.pendingHex : regView.activeHex)
+                : rstHex;
+            const prevHex = regView
+                ? (session.compareMode === "reset"
+                    ? regView.resetHex
+                    : session.compareMode === "prev"
+                        ? regView.prevHex
+                        : regView.baseHex)
+                : rstHex;
+            try { activeReg.lastVal = parseBigInt(prevHex); } catch (_) { activeReg.lastVal = activeReg.resetVal; }
+            editor.value = targetHex;
+            editor.classList.remove("invalid");
+            if (typeof update_field_value_testers === "function") {
+                update_field_value_testers();
+            } else {
+                refreshBits(true);
+            }
+        }
+
+        // Field-level inline blame badges in Description column (cells[5])
+        if (regView?.fieldBlame && regView.fieldBlame.size) {
+            for (const meta of activeReg.fieldsMeta) {
+                const bl = regView.fieldBlame.get(meta.name);
+                if (!bl) continue;
+                const descCell = meta.row.cells[5] || meta.row.cells[meta.row.cells.length - 1];
+                if (!descCell) continue;
+                const pill = el("button", "csr-field-blame-pill", `@ #${bl.lastLine} (${bl.count}x)`);
+                pill.type = "button";
+                pill.title = `Jump to line #${bl.lastLine}`;
+                pill.onclick = ev => {
+                    ev.stopPropagation();
+                    if (bl.lastIdx !== undefined) session.jumpToLine(bl.lastIdx);
+                };
+                descCell.append(pill);
+            }
+        }
+    }
+
+    function syncTraceAddressTable() {
+        const tbl = activeAddrTable;
+        if (!tbl) return;
+        const session = window.csrTraceSession;
+        const heading = (tbl.closest(".csr-grid") || tbl).previousElementSibling;
+        heading?.querySelector(".csr-addr-changed-filter")?.remove();
+        tbl.querySelectorAll(".csr-trace-col").forEach(n => n.remove());
+        for (let r = 1; r < tbl.rows.length; r++) tbl.rows[r].hidden = false;
+
+        if (!session || !session.active || typeof session.getSummaryMap !== "function") return;
+        const summary = session.getSummaryMap();
+        const headRow = tbl.rows[0];
+        if (!headRow) return;
+
+        const thVal = el("th", "csr-trace-col", "Value (A → B)");
+        const thWr = el("th", "csr-trace-col", "W/R");
+        headRow.append(thVal, thWr);
+
+        const curBase = typeof CurrentID === "number" ? RAL.get_path(CurrentID) : "";
+        const applyRowFilter = () => {
+            for (let r = 1; r < tbl.rows.length; r++) {
+                const row = tbl.rows[r];
+                if (!addrChangedOnly) { row.hidden = false; continue; }
+                row.hidden = row.dataset.csrTraceChanged !== "1";
+            }
+        };
+
+        if (heading) {
+            const lbl = el("label", "csr-addr-changed-filter");
+            const chk = document.createElement("input");
+            chk.type = "checkbox";
+            chk.checked = addrChangedOnly;
+            chk.onchange = () => { addrChangedOnly = chk.checked; applyRowFilter(); };
+            lbl.append(chk, document.createTextNode(" Changed only"));
+            heading.append(lbl);
+        }
+
+        for (let r = 1; r < tbl.rows.length; r++) {
+            const row = tbl.rows[r];
+            const tdVal = el("td", "csr-trace-col csr-wb-mono", "–");
+            const tdWr = el("td", "csr-trace-col csr-wb-mono", "–");
+            row.dataset.csrTraceChanged = "0";
+            if (!row.classList.contains("reserved-addr")) {
+                const a = row.querySelector("a[data-id], a[data-csr-id]");
+                let fullPath = "";
+                if (a?.href) {
+                    try { fullPath = new URL(a.href, window.location.href).searchParams.get("p") || ""; } catch (_) {}
+                }
+                if (!fullPath) {
+                    const rel = a?.textContent?.trim() || "";
+                    fullPath = curBase ? `${curBase}.${rel}` : rel;
+                }
+                const info = summary.get(fullPath);
+                if (info) {
+                    tdVal.textContent = info.changed ? `${info.baseHex} → ${info.endHex}` : info.endHex;
+                    tdWr.textContent = `${info.writes}/${info.reads}` + (info.pulses ? ` ⚡${info.pulses}` : "");
+                    if (info.changed) {
+                        tdVal.classList.add("is-changed");
+                        row.dataset.csrTraceChanged = "1";
+                    }
+                } else if (fullPath) {
+                    const dotPrefix = fullPath + ".";
+                    const brkPrefix = fullPath + "[";
+                    let chg = 0, w = 0, rd = 0, pls = 0, err = false;
+                    for (const [sp, sinfo] of summary.entries()) {
+                        if (!sp.startsWith(dotPrefix) && !sp.startsWith(brkPrefix)) continue;
+                        if (sinfo.changed) chg++;
+                        w += sinfo.writes || 0;
+                        rd += sinfo.reads || 0;
+                        pls += sinfo.pulses || 0;
+                        if (sinfo.hasError) err = true;
+                    }
+                    if (chg || w || rd || pls || err) {
+                        tdVal.textContent = chg ? `${chg} changed` : "touched";
+                        tdWr.textContent = `${w}/${rd}` + (pls ? ` ⚡${pls}` : "") + (err ? " !" : "");
+                        if (chg) {
+                            tdVal.classList.add("is-changed");
+                            row.dataset.csrTraceChanged = "1";
+                        }
+                    }
+                }
+            }
+            row.append(tdVal, tdWr);
+        }
+        applyRowFilter();
+    }
 
     function enhanceSidebarChrome() {
         const strip = document.querySelector("#_SBTitlebar .sb-button-strip");
@@ -187,6 +489,8 @@
                     if (hasDelta) {
                         const flipped = ((deltaMask >> BigInt(n)) & 1n) === 1n;
                         bitEl.classList.toggle("just-changed", flipped);
+                    } else {
+                        bitEl.classList.remove("just-changed");
                     }
                 }
                 continue;
@@ -210,6 +514,8 @@
                         void bitEl.offsetWidth;
                         bitEl.classList.add("csr-flash");
                     }
+                } else {
+                    bitEl.classList.remove("just-changed");
                 }
             }
         }
@@ -234,6 +540,11 @@
                 meta.row.classList.toggle("csr-row-changed", fieldChanged);
                 for (const sp of meta.spanEls) {
                     sp.classList.toggle("just-changed", fieldChanged);
+                }
+            } else {
+                meta.row.classList.remove("csr-row-changed");
+                for (const sp of meta.spanEls) {
+                    sp.classList.remove("just-changed");
                 }
             }
             for (const sp of meta.spanEls) {
@@ -629,9 +940,22 @@
         }
         const copyBtn = el("button", "csr-action-btn csr-copy-btn", "Copy");
         copyBtn.type = "button";
-        copyBtn.title = "Copy test value";
-        copyBtn.onclick = () => copyText(editorInput.value.trim(), copyBtn);
-        editorWrap.append(copyBtn);
+        copyBtn.title = "Copy test value / snippet";
+        const snipSel = el("select", "csr-snippet-select");
+        snipSel.title = "Copy snippet format";
+        snipSel.innerHTML = [
+            '<option value="hex">Hex</option>',
+            '<option value="crmw">C RMW</option>',
+            '<option value="devmem">devmem</option>',
+            '<option value="mwl">U-Boot mw.l</option>',
+            '<option value="mwr">JTAG mwr</option>',
+        ].join("");
+        copyBtn.onclick = () => {
+            let curV = 0n;
+            try { curV = parseBigInt(editorInput.value); } catch (_) { curV = 0n; }
+            copyText(formatSnippet(snipSel.value, node, width, curV), copyBtn);
+        };
+        editorWrap.append(snipSel, copyBtn);
 
         editorInput.addEventListener("input", () => {
             if (editorInput.classList.contains("invalid")) {
@@ -658,9 +982,10 @@
 
             const foot = el("div", "csr-layout-foot");
             const legend = el("div", "csr-legend");
+            const anyReset = fieldsMeta.some(m => m.hasReset);
             legend.append(
                 el("span", "csr-legend-item is-delta", "Changed now"),
-                el("span", "csr-legend-item is-modified", "Differs from reset"),
+                el("span", "csr-legend-item is-modified", anyReset ? "Differs from reset" : "Non-zero"),
                 el("span", "csr-legend-hint", "Click field bar to locate · Click bit to flip")
             );
             foot.append(statusEl, legend);
@@ -675,7 +1000,9 @@
         emptyFilterRow.hidden = true;
         const emptyCell = emptyFilterRow.insertCell();
         emptyCell.colSpan = table.rows[0]?.cells.length || 7;
-        emptyCell.textContent = "No fields differ from reset value.";
+        emptyCell.textContent = fieldsMeta.some(m => m.hasReset)
+            ? "No fields differ from reset value."
+            : "No non-zero fields.";
         (table.tBodies[0] || table).append(emptyFilterRow);
 
         activeReg = {
@@ -692,6 +1019,7 @@
             lastDeltaBits: [],
         };
         refreshBits(false);
+        syncTraceBannerAndReg();
 
         // On narrow screens where the bitmap scrolls horizontally, reveal the lowest defined bit initially.
         const bitmapEl = panel?.querySelector(".csr-bitmap");
@@ -811,6 +1139,8 @@
 
     function decoratePage() {
         activeReg = null;
+        activeAddrTable = null;
+        previewPending = false;
         const node = RAL.get_node(CurrentID);
         const panel = byId("_ContentContainer")?.firstElementChild;
         const title = byId("_Content.name");
@@ -834,7 +1164,12 @@
             decorateRegisterPage(primaryTable, node);
         } else {
             primaryTable = tables.find(t => t.querySelector("a[data-id], a[data-csr-id]")) || null;
-            if (primaryTable) decorateAddressTable(primaryTable);
+            if (primaryTable) {
+                activeAddrTable = primaryTable;
+                decorateAddressTable(primaryTable);
+                syncTraceAddressTable();
+                syncTraceBannerAndReg();
+            }
         }
 
         for (const t of tables) {
@@ -862,6 +1197,8 @@
         prevAddressUpdate?.();
         const panel = byId("_ContentContainer")?.firstElementChild;
         if (panel) decorateNodeInfo(panel);
+        syncTraceBannerAndReg();
+        syncTraceAddressTable();
     };
 
     userHooks.onRegValueEditorChange = () => refreshBits(true);

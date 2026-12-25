@@ -324,20 +324,32 @@ def _build_block_rows(
                 reg_decl = _format_inst_decl(ch)
                 reg_desc = (ch.get_property("desc", default="") or "").strip()
 
-                # Shadow column (prefer scope-local path inside REGFILE; skip unexpressible cross-array refs)
+                def _format_scoped_ref(ref_obj: Any) -> str:
+                    target_node = ref_obj.node if isinstance(ref_obj, PropertyReference) else ref_obj
+                    if hasattr(target_node, "get_path"):
+                        t_path = target_node.get_path()
+                        ancestors: list[Node] = []
+                        cur: Node | None = scope
+                        while cur is not None and cur != top:
+                            cp = cur.get_path()
+                            if t_path.startswith(cp + "."):
+                                rel = _format_ref_path(ref_obj, cp)
+                                lead = rel.split(".", 1)[0].split("[", 1)[0].split("->", 1)[0]
+                                shadowed = any(
+                                    any(c.inst_name == lead for c in inter.children())
+                                    for inter in ancestors
+                                )
+                                if not shadowed:
+                                    return rel
+                            ancestors.append(cur)
+                            cur = cur.parent
+                    return _format_ref_path(ref_obj, root_prefix)
+
+                # Shadow column (prefer nearest ancestor scope path; skip unexpressible cross-array refs)
                 def _fmt_shadow_trig(trig: Any, mode_ch: str, reg_inst_name: str = ch.inst_name) -> str:
                     if trig is None:
                         return mode_ch
-                    target_node = trig.node if isinstance(trig, PropertyReference) else trig
-                    scope_path = scope.get_path()
-                    if not is_root and hasattr(target_node, "get_path"):
-                        t_path = target_node.get_path()
-                        if t_path.startswith(scope_path + "."):
-                            trig_str = _format_ref_path(trig, scope_path)
-                        else:
-                            trig_str = _format_ref_path(trig, root_prefix)
-                    else:
-                        trig_str = _format_ref_path(trig, root_prefix)
+                    trig_str = _format_scoped_ref(trig)
                     if "[]" in trig_str:
                         bag.warn(
                             "W006_ARRAY_BIND_SKIPPED",
@@ -437,10 +449,15 @@ def _build_block_rows(
                     if isinstance(rst_sig, SignalNode) and (
                         default_rst is None or rst_sig.get_path() != default_rst.get_path()
                     ):
-                        if rst_sig.parent == scope:
-                            f_props.append(f"resetsignal={rst_sig.inst_name}")
+                        rst_ref = _format_scoped_ref(rst_sig)
+                        if "[]" in rst_ref:
+                            bag.warn(
+                                "W006_ARRAY_BIND_SKIPPED",
+                                src_loc,
+                                f"数组内跨作用域 resetsignal '{ch.inst_name}.{fn.inst_name}: {rst_ref}' 无法用扁平路径表达，已跳过。",
+                            )
                         else:
-                            f_props.append(f"resetsignal={_format_ref_path(rst_sig, root_prefix)}")
+                            f_props.append(f"resetsignal={rst_ref}")
 
                     # Parity handling
                     if not is_ext and fn.implements_storage:

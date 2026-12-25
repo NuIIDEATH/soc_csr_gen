@@ -46,15 +46,38 @@ csr_gen gen demo_isp.xlsx -o out/demo_isp --targets all
 #    produces html/, rdl/manifest.json, spec/, and <module>_addr_map.md/.csv)
 csr_gen doc soc_top.xlsx -o out/soc_top --targets html,summary,rdl -D EXTRA=1
 
-# 5. Reverse RDL-to-Excel conversion & CLI quick reference
+# 5. Reverse RDL-to-Excel conversion, semantic ABI diff, Git textconv & CLI quick reference
 csr_gen from-rdl ip.rdl -o ip.xlsx --force
+csr_gen diff old_ip.rdl new_ip.xlsx --format md --fail-on-breaking
+csr_gen textconv demo_isp.xlsx
 csr_gen ref          # Show all 20 Access types, INTR edges, Kind aliases, and valid @cpuif values
 csr_gen --version    # Show installed version
 ```
 
-### Offline HTML
+### Offline HTML & Debug Workbench
 
-Both `gen` and `doc` `html` targets produce a single self-contained `html/index.html`. Double-click to browse and search offline, or share as a single file. PeakRDL data, scripts, styles, fonts, and search index are embedded, and LaTeX math (`$...$`) is rendered to native MathML at build time. Register pages include an interactive bit-layout diagram (click a field bar to jump to its row; click a bit cell to toggle `0`/`1`) and live value diff tracking. External URLs or remote images referenced inside user descriptions still require network access.
+Both `gen` and `doc` `html` targets produce a single self-contained `html/index.html`. Double-click to browse and search offline, or share as a single file. PeakRDL data, scripts, styles, fonts, and search index are embedded, and LaTeX math (`$...$`) is rendered to native MathML at build time. Register pages include an interactive bit-layout diagram (click a field bar to jump to its row; click a bit cell to toggle `0`/`1`), live value diff tracking, and a **Snippet Copy** selector (`Hex`, `C RMW`, `devmem`, `U-Boot mw.l`, `JTAG mwr`).
+
+Press `T` (or click **Trace** in the sidebar bar) to open the offline **Trace Replay & Static Dump Workbench**:
+- **Trace Replay**: Paste or drop logs (`writel`/`iowrite32`, `devmem`, `mw.l`/`md.l`, UVM RAL, CSV, `#trigger sig`) to step through HW-semantic state changes (`W1C`/`W1P`/`RW1`/`RC`/`RO`/shadow buffers), read-back mismatch checks, per-register event timelines, field blame tags, and snapshot jumps back into the bit-layout viewer.
+- **Static Dump**: Paste `addr: val` or hexdump lines to batch-decode all non-default registers and enum fields.
+
+External URLs or remote images referenced inside user descriptions still require network access.
+
+### Semantic Diff & Git Integration
+
+Compare `.xlsx` (Block or Map) and `.rdl` specs in any combination with `csr_gen diff`. Add `--fail-on-breaking` in CI to block ABI-breaking changes (removed nodes/fields, shifted offsets/bits, changed access/reset/enum values) with exit code `1`.
+
+Enable readable `git diff` / `git log -p` for `.xlsx` files:
+
+```ini
+# .gitattributes
+*.xlsx diff=csr
+```
+
+```bash
+git config diff.csr.textconv "csr_gen textconv"
+```
 
 ### Strict Mode & Output Publishing
 
@@ -152,9 +175,9 @@ Handwritten RDL sources share compilation context in mount order; referenced typ
 
 | Code | Meaning |
 | :---: | :--- |
-| `0` | Success (and zero warnings under `--strict`) |
-| `1` | Spreadsheet syntax, static validation, window overflow, overlap error, or warning under `--strict` |
-| `2` | PeakRDL compilation or backend export error (mapped back to source coordinates) |
+| `0` | Success (and zero warnings under `--strict`; or no breaking changes / no `--fail-on-breaking` for `diff`) |
+| `1` | Spreadsheet syntax, static validation, window overflow, overlap error, warning under `--strict`, or breaking change under `diff --fail-on-breaking` |
+| `2` | PeakRDL compilation or backend export error (also spreadsheet/compile failure during `diff`) |
 | `3` | CLI argument, file I/O, or environment error (e.g. missing `pyslang`) |
 
 ## Cookbook
