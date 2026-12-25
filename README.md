@@ -109,6 +109,8 @@ All targets are staged first and replaced atomically file-by-file, with rollback
 
 ### Block Sheet (`@type: block`)
 
+![Block Sheet Example (vision.xlsx)](docs/images/excel_block_sheet.png)
+
 - **Metadata Header (Rows 1–8)**: `@type`, `@module` (must be a valid SystemRDL and SystemVerilog identifier), `@regwidth` (`32`/`64`), `@reset` (`arst_n` + `async_low`/`async_high`/`sync_low`/`sync_high`), `@cpuif` (`apb4-flat`, `apb4`, `apb3-flat`, `apb3`, `axi4-lite-flat`, `axi4-lite`, `avalon-flat`, `avalon`, `obi-flat`, `obi`, `wishbone-flat`, `wishbone`, `passthrough`), `@err_if_bad_addr`, `@err_if_bad_rw`, `@parity`.
 - **11 Main Columns (`A:K`, Row 10 headers with hover comments)**: `Kind | Offset | RegName | FieldName | Bits | Access | Reset | Shadow | Enum | RDL_Props | Desc`. Extra trailing columns whose header starts with `#` or `//` are ignored by the parser. `Offset` and `RSVD` sizes accept `4K`/`4KiB`/`1MiB`; `Reset` accepts `'0`/`'1` all-zeros/all-ones expansion.
 - **Supported `Kind` values**: `REG`, `EXT_REG`, `INTR(raw,en,...)` (aliases `INTR2`/`INTR3`/`INTR4`), `MEM`, `REGFILE`/`REGFILE(external)`/`END_REGFILE`, `RSVD`/`RSVD(razwi)`/`RSVD(blackbox)`, `SIGNAL`, `ENUM`, `INCLUDE`, `PROP`, `BIND`.
@@ -123,6 +125,8 @@ All targets are staged first and replaced atomically file-by-file, with rollback
 - **IP-XACT Compatibility**: `peakrdl-ipxact` does not support exporting both `reg` and `mem` inside the same `addrmap`. When mixed nodes are detected, `csr_gen` emits `W_IPXACT_MEM_DROPPED` (blocking under `--strict`). To preserve memories in IP-XACT, place them in a dedicated `addrmap` or mount them at the Map level.
 
 ### Map Sheet (`@type: map`)
+
+![SoC Map Sheet Example (soc.xlsx)](docs/images/excel_map_sheet.png)
 
 - **Metadata Header (Rows 1–3)**: `@type` (`map`), `@module`, `@desc`.
 - **8 Main Columns (`A:H`, Row 5 headers with hover comments)**: `Kind | InstName | BaseAddr | WindowSize | SourceType | SourcePath | TopName | Desc`. `BaseAddr` supports `0x...`, `64K`, and relative `+64K`; `WindowSize` accepts `4K`/`64K`/`1M`/`4KiB`/`1MiB`.
