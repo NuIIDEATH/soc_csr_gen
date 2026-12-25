@@ -63,6 +63,20 @@ Click **Trace** at the top-right of the breadcrumb bar (or press `T`) to open th
 - **Range Selection & Replay Modes (`[A, B]`)**: Inspect any window `[A, B]` via inline hover `A` pills, toolbar **Pin A**, forward/reverse `Shift+Click`, mouse-dragging on the line-number gutter or 10px timeline scrubber, or typing line numbers into the editable **Range** bar. Switch between **Accum** (cumulative `1..B` diff over `A..B`) and **Isolate** (clean replay from reset on `A..B`), and export pruned replay scripts (`writel` / `devmem` / `mw.l`) or Markdown / JSON diffs.
 - **Static Dump**: Paste `addr: val` or hexdump lines to batch-decode all non-default registers and enum fields, with Markdown / JSON export.
 
+#### Screenshots
+
+| Interactive Register Bit Layout & Live Diff |
+| :---: |
+| ![Interactive Register Bit Layout and Live Diff](docs/images/html_register_bitmap.png) |
+
+| 3-Pane Offline Trace Workbench (`[A, B]` Range, Field Blame & Diagnostics) |
+| :---: |
+| ![3-Pane Offline Trace Workbench](docs/images/html_trace_workbench.png) |
+
+| SoC Address Map with Live Trace Overlay & Container Rollups |
+| :---: |
+| ![SoC Address Map with Live Trace Overlay](docs/images/html_soc_addrmap.png) |
+
 External URLs or remote images referenced inside user descriptions still require network access.
 
 ### Semantic Diff & Git Integration
