@@ -21,7 +21,7 @@ uv pip install -e ".[dev]"
 . .venv/bin/activate
 ```
 
-Open `examples/build/soc/html/index.html` or the checked-in [SoC offline HTML](output/soc/html/index.html) directly in a browser. Expand `u_vision → CH_CFG` in the tree to inspect `weight`'s bit position and reset value. Every HTML file is standalone and supports offline search without a web server.
+Open `examples/build/soc/html/index.html` or the checked-in [SoC offline HTML](output/soc/html/index.html) directly in a browser. Expand `u_vision → CH_CFG` in the tree to inspect `weight`'s bit position and reset value. Every HTML file is standalone and supports offline search without a web server. Click **Trace** at the top-right of the breadcrumb bar (or press `T`) to open the docked 3-pane Trace Replay & Static Dump Workbench right next to the datasheet.
 
 **Single-Block HTML**: `csr_gen gen` defaults to `rdl,rtl,html,cheader,uvm`. Passing `--targets` replaces the default list, so include `html` if you want the web page (e.g. `csr_gen gen examples/inputs/vision.xlsx -o examples/build/vision --targets html`).
 
@@ -267,10 +267,19 @@ csr_gen lint examples/inputs/soc.xlsx -D TIMER_BASE=64 --diag-format json --stri
 csr_gen gen examples/inputs/vision.xlsx -o examples/build/rejected --targets rdl,ipxact --strict
 ```
 
-Optional RTL & C header lint checks:
+Optional RTL, C header, ABI diff, round-trip, and Git textconv checks:
 
 ```bash
 verilator --lint-only --top-module vision -Wno-fatal \
   examples/output/vision/rtl/vision_pkg.sv examples/output/vision/rtl/vision.sv
 gcc -std=c11 -fsyntax-only -Iexamples/output/vision/cheader examples/check_layout.c
+
+# Compare checked-in RDL against editable Excel (exit 0 when ABI-equivalent)
+csr_gen diff examples/output/vision/rdl/vision.rdl examples/inputs/vision.xlsx --fail-on-breaking
+
+# Round-trip RDL back to a styled Excel workbook
+csr_gen from-rdl examples/output/vision/rdl/vision.rdl -o examples/build/vision_roundtrip.xlsx --force
+
+# Render deterministic plain-text Excel output for Git diffs
+csr_gen textconv examples/inputs/soc.xlsx
 ```

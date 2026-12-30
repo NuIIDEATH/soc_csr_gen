@@ -1,69 +1,142 @@
 # csr_gen
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
+[![Version 1.1.0](https://img.shields.io/badge/Version-1.1.0-0D9488.svg)](pyproject.toml)
+[![SystemRDL 2.0](https://img.shields.io/badge/SystemRDL-2.0%20%7C%20PeakRDL-4F46E5.svg)](https://systemrdl.org)
 
-`csr_gen` is a CSR automation frontend built on **SystemRDL 2.0** and the **PeakRDL** ecosystem. It compiles dual-sheet Excel specifications (Block sheets and Map sheets) into `.rdl`, then invokes PeakRDL backends to generate SystemVerilog RTL, UVM RAL, C headers, IP-XACT, and self-contained interactive HTML documentation.
+**Excel-to-SystemRDL 2.0 & PeakRDL CSR automation frontend** for IP blocks and SoC address maps.
 
-## End-to-End Examples
+Author registers in zero-VBA interactive Excel sheets, validate them statically with exact row/column diagnostics, and compile once to SystemVerilog RTL, UVM RAL, C headers, IP-XACT, address summaries, and a **single-file offline HTML datasheet with a built-in Trace Replay & Static Dump Workbench**.
 
-Start with the [Examples Guide](examples/README.md). You can edit [vision.xlsx](examples/inputs/vision.xlsx) directly and compare it against the generated [RTL](examples/output/vision/rtl/vision.sv), [SoC address map](examples/output/soc/soc_addr_map.md), and [offline interactive HTML](examples/output/soc/html/index.html). The examples cover 20 field access policies, register files, interrupt groups, shadow buffering, and mixed imports from RDL, UVM RAL, and IP-XACT. After installation, run `./examples/run.sh` to build fresh outputs under `examples/build/`.
+[Quick Start](#quick-start) · [CLI Reference](#cli-reference) · [Offline HTML & Trace Workbench](#offline-html--trace-workbench) · [Semantic Diff & Git](#semantic-diff--git-integration) · [Dual-Sheet Reference](#dual-sheet-reference) · [Examples](examples/README.md) · [License](#license)
+
+> **Documentation**: [User Guide (EN)](docs/user-guide.md) · [用户手册 (中文)](docs/user-guide.zh-CN.md) · [Developer Guide (EN)](docs/developer-guide.md) · [开发文档 (中文)](docs/developer-guide.zh-CN.md) · [LLM Guide (`llms.txt`)](llms.txt)
+
+---
+
+## Key Features
+
+- **Dual-Sheet Workflow**: `Block` sheets (`@type: block`) model single-IP registers, fields, interrupt groups, memories, and regfiles. `Map` sheets (`@type: map`) recursively mount child Maps, Block `.xlsx` files, handwritten `.rdl`, IP-XACT `.xml`, and UVM RAL (`.sv`/`.svh`/`.f` via `pyslang` AST).
+- **Zero-VBA Interactive Excel Templates**: Hidden `_dropdowns` sheet, `DefinedName` ranges, hidden helper column `Z`, 5-layer `FormulaRule` conditional formatting, live `OVERVIEW` counters, `LEGEND` badges, column-header-only comments, `@` text formatting, and an English `Guide` tab.
+- **Self-Contained Offline HTML**: Single `html/index.html` with embedded PeakRDL data, fonts, styles, search index, native MathML rendering for `$...$` LaTeX, interactive bit-layout diagram, live bit-diff tracking, and snippet copy (`Hex`, `C RMW`, `devmem`, `U-Boot mw.l`, `JTAG mwr`).
+- **Docked 3-Pane Trace Workbench**: Replay bus logs (`writel`/`iowrite32`, `devmem`, `mw.l`/`md.l`, `mwr`/`mrd`, UVM RAL, CSV, `#trigger`) with HW-semantic field rules, `[A, B]` range selection, `Accum` vs `Isolate` replay, field blame tags, Shadow `Active`/`Pending` preview, sidebar heat badges, and pruned replay script export.
+- **Round-Trip & CI Guardrails**: Convert `.rdl` back to styled `.xlsx` (`from-rdl`), compare any `.xlsx`/`.rdl` pair for ABI-breaking changes (`diff --fail-on-breaking`), and render clean Git diffs for Excel (`textconv`).
+- **Atomic Publishing**: Outputs are staged and swapped atomically with rollback on failure and manifest-verified stale artifact cleanup (`.csr_gen_manifest.json`).
+
+---
 
 ## Architecture & Pipeline
 
 ```text
-Excel (.xlsx) -> Loader -> Parser -> Expander -> Validator -> Emitter (.rdl + SourceMap) -> PeakRDL
+Excel (.xlsx) ──► Loader ──► Parser ──► Expander ──► Validator ──► Emitter (.rdl + SourceMap) ──► PeakRDL Backends
+                                                                                                    ├── rtl (SV + hwif.rpt)
+                                                                                                    ├── html (offline + Workbench)
+                                                                                                    ├── cheader (.h)
+                                                                                                    ├── uvm (_ral.sv)
+                                                                                                    ├── ipxact (.xml)
+                                                                                                    └── summary (.md / .csv)
 ```
 
-- **Block Sheet (`@type: block`)**: Single-IP register specification producing `.rdl`, SystemVerilog RTL, UVM RAL, C header, IP-XACT, and standalone HTML.
-- **Map Sheet (`@type: map`)**: Subsystem / SoC integration sheet that recursively mounts child Maps, Block `.xlsx` files, handwritten `.rdl`, IP-XACT `.xml`, and UVM RAL (`.sv`/`.svh`/`.f`, statically analyzed via `pyslang` AST).
-- **Zero-VBA Interactive Excel Templates**: Uses a hidden `_dropdowns` sheet, `DefinedName` ranges, hidden helper column `Z`, 5-layer `FormulaRule` conditional formatting (section banners / 3-tier error-mask-required checks / structural row dividers / `Kind` & `Access` font-color syntax highlighting / new-block surface fill), live `OVERVIEW` formula counters, `LEGEND` badges, column-header-only comments, `@` text formatting, and a built-in English `Guide` reference tab.
+---
+
+## End-to-End Examples
+
+Start with the [Examples Guide](examples/README.md). Edit [vision.xlsx](examples/inputs/vision.xlsx) and compare it against the generated [RTL](examples/output/vision/rtl/vision.sv), [SoC address map](examples/output/soc/soc_addr_map.md), and [offline interactive HTML](examples/output/soc/html/index.html). The suite demonstrates 20 field access policies, register files, interrupt groups, shadow buffering, and mixed imports from RDL, IP-XACT, and UVM RAL.
+
+Run `./examples/run.sh` to build fresh outputs under `examples/build/` and diff them against `examples/output/`.
+
+---
 
 ## Quick Start
 
+### 1. Install
+
 ```bash
-# Install
 git clone https://github.com/NuIIDEATH/soc_csr_gen.git
 cd soc_csr_gen
 uv venv --python 3.12 .venv
 uv pip install -e ".[dev]"
 . .venv/bin/activate
+```
 
-# 1. Generate templates (--with-examples / --module <name> optional; pass --force to overwrite)
+### 2. Common Workflows
+
+```bash
+# Generate interactive Excel templates (--with-examples / --module <name> optional; --force to overwrite)
 csr_gen init demo_isp.xlsx --type block --with-examples --module demo_isp
 csr_gen init soc_top.xlsx --type map --with-examples
 # To lint the example Map directly, generate the two child sheets it references:
 csr_gen init isp/isp_subsys.xlsx --type block --with-examples
 csr_gen init uart/uart.xlsx --type block --with-examples
 
-# 2. Static lint (auto-detects Block / Map; supports --sheet and -D macro defines)
+# Static lint (auto-detects Block / Map; supports --sheet, --strict, --diag-format json, and -D)
 csr_gen lint demo_isp.xlsx
 csr_gen lint soc_top.xlsx --strict --diag-format json -D EXTRA=1
 
-# 3. Single-block generation (supports --targets all, -q/--quiet; archives inputs into spec/)
+# Single-block generation (archives input sheet into <out>/spec/)
 csr_gen gen demo_isp.xlsx -o out/demo_isp --targets all
 
-# 4. Subsystem / SoC recursive generation (supports --cache-dir, --targets all, -q;
-#    produces html/, rdl/manifest.json, spec/, and <module>_addr_map.md/.csv)
+# Subsystem / SoC recursive generation (produces html/, rdl/manifest.json, spec/, and <module>_addr_map.md/.csv)
 csr_gen doc soc_top.xlsx -o out/soc_top --targets html,summary,rdl -D EXTRA=1
 
-# 5. Reverse RDL-to-Excel conversion, semantic ABI diff, Git textconv & CLI quick reference
+# Reverse RDL-to-Excel conversion, semantic ABI diff, Git textconv & quick reference
 csr_gen from-rdl ip.rdl -o ip.xlsx --force
 csr_gen diff old_ip.rdl new_ip.xlsx --format md --fail-on-breaking
 csr_gen textconv demo_isp.xlsx
-csr_gen ref          # Show all 20 Access types, INTR edges, Kind aliases, and valid @cpuif values
-csr_gen --version    # Show installed version
+csr_gen ref
+csr_gen --version
 ```
 
-### Offline HTML & Debug Workbench
+---
 
-Both `gen` and `doc` `html` targets produce a single self-contained `html/index.html`. Double-click to browse and search offline, or share as a single file. PeakRDL data, scripts, styles, fonts, and search index are embedded, and LaTeX math (`$...$`) is rendered to native MathML at build time. Register pages include an interactive bit-layout diagram (click a field bar to jump to its row; click a bit cell to toggle `0`/`1`), live value diff tracking, and a **Snippet Copy** selector (`Hex`, `C RMW`, `devmem`, `U-Boot mw.l`, `JTAG mwr`).
+## CLI Reference
 
-Click **Trace** at the top-right of the breadcrumb bar (or press `T`) to open the docked 3-pane **Trace Replay & Static Dump Workbench** on the right (with one-click toggle to a bottom dock and full-page `.log`/`.txt`/`.csv` drag-and-drop):
-- **Persistent Trace Session (`csrTraceSession`)**: Keep the active trace snapshot alive across page navigation with **Follow** / **Pin** modes, live sidebar tree badges (`W` / `R` / `Δ` / `⚡` / `!`) and filters (`All` / `Chg` / `Tch` / `!`), live `Value (A → B)` and `W/R` columns (plus `Changed only` filtering) on **Address map** pages, per-register event timelines, Shadow **Active / Pending** preview pills, and inline field blame tags (`@ #line (Nx)`).
-- **Range Selection & Replay Modes (`[A, B]`)**: Inspect any window `[A, B]` via inline hover `A` pills, toolbar **Pin A**, forward/reverse `Shift+Click`, mouse-dragging on the line-number gutter or 10px timeline scrubber, or typing line numbers into the editable **Range** bar. Switch between **Accum** (cumulative `1..B` diff over `A..B`) and **Isolate** (clean replay from reset on `A..B`), and export pruned replay scripts (`writel` / `devmem` / `mw.l`) or Markdown / JSON diffs.
-- **Static Dump**: Paste `addr: val` or hexdump lines to batch-decode all non-default registers and enum fields, with Markdown / JSON export.
+| Command | Purpose | Key Options |
+| :--- | :--- | :--- |
+| `csr_gen init OUTPUT` | Generate styled Block or Map `.xlsx` template | `--type block\|map` (req), `--module`, `--with-examples`, `--force` |
+| `csr_gen lint INPUT` | Static validation (auto-detects Block / Map) | `--sheet`, `--strict`, `--access-map`, `-D MACRO=VAL`, `--diag-format text\|json` |
+| `csr_gen gen BLOCK -o DIR` | Generate single-block artifacts | `--targets rdl,rtl,html,cheader,uvm,ipxact,all`, `--cpuif`, `--err-if-bad-addr`, `--err-if-bad-rw`, `--strict`, `--access-map`, `-q` |
+| `csr_gen doc MAP -o DIR` | Recursive SoC/subsystem generation | `--targets html,summary,rdl,cheader,uvm,ipxact,all`, `--cache-dir`, `--strict`, `-D MACRO=VAL`, `--access-map`, `-q` |
+| `csr_gen from-rdl RDL -o XLSX` | Reverse-convert `.rdl` to styled `.xlsx` | `--top`, `--module`, `--type auto\|block\|map`, `--cpuif`, `-I PATH`, `--access-map`, `--force`, `-q` |
+| `csr_gen diff OLD NEW` | Semantic ABI diff across `.xlsx` / `.rdl` | `--format text\|md\|json`, `--fail-on-breaking`, `--sheet-old/--sheet-new`, `--top-old/--top-new`, `-I PATH`, `-D`, `--access-map`, `--diag-format` |
+| `csr_gen textconv XLSX` | Deterministic plain-text snapshot for Git | `--sheet` |
+| `csr_gen ref` | Print Access policies, INTR edges, Kind aliases, `@cpuif` values | `--diag-format text\|json` |
 
-#### Screenshots
+All commands accept `--help`.
+
+---
+
+## Offline HTML & Trace Workbench
+
+Both `gen` and `doc` `html` targets produce a single self-contained `html/index.html` you can double-click to browse and search offline or share as one file. PeakRDL data, scripts, styles, fonts, and the search index are embedded, and LaTeX math (`$...$`) is rendered to native MathML at build time.
+
+Register pages include:
+- An **interactive bit-layout diagram** (click a field span to jump to its row; click a bit cell to flip `0`/`1`).
+- **Live value diff tracking** against reset and the previous test value.
+- A **Snippet Copy** selector (`Hex`, `C RMW`, `devmem`, `U-Boot mw.l`, `JTAG mwr`).
+
+### Trace Replay & Static Dump Workbench
+
+Click **Trace** at the top-right of the breadcrumb bar (or press `T`) to open the docked 3-pane workbench on the right. Use the dock toggle button to switch to a bottom dock, or drag any `.log`/`.txt`/`.csv` file onto the browser window to load and replay immediately.
+
+- **Persistent Trace Session (`csrTraceSession`)**: Keep the active snapshot across page navigation with **Follow** (auto-jump to hit register) and **Pin** (lock current register while stepping). Sidebar nodes show live heat badges (`W` / `R` / `Δ` / `⚡` / `!`) and filters (`All` / `Chg` / `Tch` / `!`), with container rollups for large hierarchies (plus sparse-tree fallback above 2,048 nodes).
+- **Address Map & Register Overlays**: **Address map** pages display live `Value (A → B)` and `W/R` columns with a `Changed only` toggle. Register pages display Shadow **Active / Pending** preview pills and inline field blame tags (`@ #line (Nx)`).
+- **Range Selection & Replay (`[A, B]`)**: Inspect any window `[A, B]` in **Accum** mode (cumulative `1..B` state, diffed over `A..B`) or **Isolate** mode (clean replay from reset on `A..B`). Export pruned replay scripts (`writel` / `devmem` / `mw.l`, stripping reads and no-op writes) or Markdown / JSON diffs.
+- **Static Dump**: Paste `addr: val` (including bare hex) or hexdump lines to batch-decode all non-default registers and enum fields, with Markdown / JSON export.
+
+| Interaction | Behavior |
+| :--- | :--- |
+| `T` / **Trace** button | Toggle docked Trace Workbench |
+| `Click` row | Move cursor `B` (keeps `A` if `idx >= A`; clears `A` if `idx < A`) |
+| `↑` / `↓` | Step backward/forward (stepping above the first line enters `Baseline`) |
+| Hover `A` pill / **Pin A** | Set or clear range start `A` |
+| `Shift+Click` row | Select normalized range `[min, max]` from anchor |
+| Drag `#` line gutter | Vertical range select with virtual-scroll edge auto-scroll (filter-aware) |
+| Drag 10px scrubber | Horizontal range select across the full trace timeline |
+| **Range** `A → B` inputs | Edit raw log line numbers directly; `×` clears `A` |
+
+### Screenshots
 
 | Interactive Register Bit Layout & Live Diff |
 | :---: |
@@ -77,11 +150,21 @@ Click **Trace** at the top-right of the breadcrumb bar (or press `T`) to open th
 | :---: |
 | ![SoC Address Map with Live Trace Overlay](docs/images/html_soc_addrmap.png) |
 
-External URLs or remote images referenced inside user descriptions still require network access.
+> External URLs or remote images referenced inside user descriptions still require network access.
 
-### Semantic Diff & Git Integration
+---
 
-Compare `.xlsx` (Block or Map) and `.rdl` specs in any combination with `csr_gen diff`. Add `--fail-on-breaking` in CI to block ABI-breaking changes (removed nodes/fields, shifted offsets/bits, changed access/reset/enum/sticky/external values) with exit code `1`. Useful options include `--top-old` / `--top-new` (select top-level `addrmap` in multi-addrmap `.rdl` files), `-I` (SystemRDL include directories), `--format text|md|json`, and `--diag-format text|json`.
+## Semantic Diff & Git Integration
+
+Compare `.xlsx` (Block or Map) and `.rdl` specs in any combination with `csr_gen diff`. Add `--fail-on-breaking` in CI to fail with exit code `1` on ABI-breaking changes (removed nodes/fields, shifted offsets/bits, changed access/reset/enum/sticky/external values, or `mem` access changes).
+
+```bash
+# Block/Map cross-format diff with Markdown report
+csr_gen diff old_ip.rdl new_ip.xlsx --format md --fail-on-breaking
+
+# Multi-addrmap RDL files with include paths
+csr_gen diff v1/top.rdl v2/top.rdl --top-old soc --top-new soc -I rtl/include --format json
+```
 
 Enable readable `git diff` / `git log -p` for `.xlsx` files:
 
@@ -94,35 +177,39 @@ Enable readable `git diff` / `git log -p` for `.xlsx` files:
 git config diff.csr.textconv "csr_gen textconv"
 ```
 
-### Strict Mode & Output Publishing
+---
 
-`lint --strict` checks input syntax and static diagnostics. To also fail on backend export warnings, pass `--strict` to `gen` or `doc`. For example, the following commands exit with code `1` if IP-XACT drops memory nodes, leaving existing outputs untouched:
+## Strict Mode & Atomic Publishing
+
+`lint --strict` checks input syntax and static diagnostics. Pass `--strict` to `gen` or `doc` to also fail on backend export warnings — for example, exiting with code `1` when IP-XACT drops memory nodes inside a mixed `reg` + `mem` `addrmap`, while leaving existing outputs untouched:
 
 ```bash
 csr_gen gen demo_isp.xlsx -o out/demo_isp --targets rdl,ipxact --strict
 csr_gen doc soc_top.xlsx -o out/soc_top --targets summary,ipxact --strict
 ```
 
-All targets are staged first and replaced atomically file-by-file, with rollback on write failure. Stale artifacts are cleaned up only after verifying paths and content digests against `.csr_gen_manifest.json`. Map `.cache/` write failures also trigger rollback. Use separate output directories per project to avoid overwriting files with matching names.
+All outputs are staged first and replaced atomically file-by-file, with rollback on write failure. Stale artifacts are removed only after verifying paths and digests against `.csr_gen_manifest.json`. Map `.cache/` write failures also trigger rollback. Use separate output directories per project.
 
-## Dual-Sheet Quick Reference
+---
+
+## Dual-Sheet Reference
 
 ### Block Sheet (`@type: block`)
 
 ![Block Sheet Example (vision.xlsx)](docs/images/excel_block_sheet.png)
 
-- **Metadata Header (Rows 1–8)**: `@type`, `@module` (must be a valid SystemRDL and SystemVerilog identifier), `@regwidth` (`32`/`64`), `@reset` (`arst_n` + `async_low`/`async_high`/`sync_low`/`sync_high`), `@cpuif` (`apb4-flat`, `apb4`, `apb3-flat`, `apb3`, `axi4-lite-flat`, `axi4-lite`, `avalon-flat`, `avalon`, `obi-flat`, `obi`, `wishbone-flat`, `wishbone`, `passthrough`), `@err_if_bad_addr`, `@err_if_bad_rw`, `@parity`.
+- **Metadata Header (Rows 1–8)**: `@type`, `@module` (valid SystemRDL and SystemVerilog identifier), `@regwidth` (`32`/`64`), `@reset` (`arst_n` + `async_low`/`async_high`/`sync_low`/`sync_high`), `@cpuif` (`apb4-flat`, `apb4`, `apb3-flat`, `apb3`, `axi4-lite-flat`, `axi4-lite`, `avalon-flat`, `avalon`, `obi-flat`, `obi`, `wishbone-flat`, `wishbone`, `passthrough`), `@err_if_bad_addr`, `@err_if_bad_rw`, `@parity`.
 - **11 Main Columns (`A:K`, Row 10 headers with hover comments)**: `Kind | Offset | RegName | FieldName | Bits | Access | Reset | Shadow | Enum | RDL_Props | Desc`. Extra trailing columns whose header starts with `#` or `//` are ignored by the parser. `Offset` and `RSVD` sizes accept `4K`/`4KiB`/`1MiB`; `Reset` accepts `'0`/`'1` all-zeros/all-ones expansion.
 - **Supported `Kind` values**: `REG`, `EXT_REG`, `INTR(raw,en,...)` (aliases `INTR2`/`INTR3`/`INTR4`), `MEM`, `REGFILE`/`REGFILE(external)`/`END_REGFILE`, `RSVD`/`RSVD(razwi)`/`RSVD(blackbox)`, `SIGNAL`, `ENUM`, `INCLUDE`, `PROP`, `BIND`.
 - **20 Built-in `Access` policies**: `RW`, `RW_NA`, `RW1`, `WO`, `RO`, `RO_WE`, `RO_CONST`, `RW_HW`, `W1P`, `W1C`, `W0C`, `W1S`, `RW_HWCLR`, `RC`, `RC_WE`, `CNT_INC`, `CNT_RO`, `CNT_INC_RC`, `CNT_INC_W1C`, `CNT_UPDN`.
 - **Interrupt Edges**: `POS`, `NEG`, `BOTH`, `LEVEL`, `NONSTICKY`.
 - **Shadow Syntax**: `W`, `R`, `W:<trigger>`, `R:<trigger>`, `W:<t1>; R:<t2>`.
   > **Note**: With PeakRDL native `buffer_writes`, software reads return the currently active value rather than the uncommitted pending value before the commit trigger fires (do not rely on read-modify-write before commit).
-- **`RDL_Props`**: Supports `reg:`, `field:`, `mem:`, `rf:` prefixes and `!key` to unset inherited properties, applied in row and in-cell order. `reset` in column `J` supports self-contained SystemRDL constant integer expressions (e.g. `reset=1 << 2`). With global `@parity = true`, both regular fields and INTR events can opt out with `!paritycheck`.
+- **`RDL_Props`**: Supports `reg:`, `field:`, `mem:`, `rf:` prefixes and `!key` to unset inherited properties, applied in row and in-cell order. `reset` in column `J` accepts self-contained SystemRDL constant integer expressions (e.g. `reset=1 << 2`). With global `@parity = true`, fields and INTR events can opt out with `!paritycheck`.
 - **RTL Helper Outputs**:
   - `rtl/<module>_hwif.rpt`: `hwif_in` / `hwif_out` signal report generated by `peakrdl-regblock`.
   - `<module>_integration_hints.txt`: Per-field SystemVerilog `assign` wiring templates emitted when `INTR(..., stat, ...)` is used.
-- **IP-XACT Compatibility**: `peakrdl-ipxact` does not support exporting both `reg` and `mem` inside the same `addrmap`. When mixed nodes are detected, `csr_gen` emits `W_IPXACT_MEM_DROPPED` (blocking under `--strict`). To preserve memories in IP-XACT, place them in a dedicated `addrmap` or mount them at the Map level.
+- **IP-XACT Compatibility**: `peakrdl-ipxact` does not support exporting both `reg` and `mem` inside the same `addrmap`. Mixed nodes emit `W_IPXACT_MEM_DROPPED` (blocking under `--strict`). Place memories in a dedicated `addrmap` or mount them at the Map level to preserve them.
 
 ### Map Sheet (`@type: map`)
 
@@ -135,7 +222,9 @@ All targets are staged first and replaced atomically file-by-file, with rollback
 
 Handwritten RDL sources share compilation context in mount order; referenced types must be defined first. The same file may be mounted multiple times with different `TopName` values.
 
-`doc --targets rdl` emits `rdl/manifest.json` with `compile_order` recording the exact compilation sequence. To recompile standalone, resolve relative to the manifest directory, compile each `rdl_file` or import each `ipxact_file` in order, then elaborate `top`. Each RDL unit is listed once with includes resolved; `source` is retained for traceability.
+`doc --targets rdl` emits `rdl/manifest.json` with `compile_order` recording the exact compilation sequence. Resolve paths relative to the manifest directory, compile each `rdl_file` or import each `ipxact_file` in order, then elaborate `top`.
+
+---
 
 ## Diagnostics Reference
 
@@ -199,6 +288,8 @@ Handwritten RDL sources share compilation context in mount order; referenced typ
 | `2` | PeakRDL compilation or backend export error (also spreadsheet/compile failure during `diff`) |
 | `3` | CLI argument, file I/O, or environment error (e.g. missing `pyslang`) |
 
+---
+
 ## Cookbook
 
 1. **Prevent Excel from turning `7:0` into a time**: Use templates from `csr_gen init` (columns pre-formatted as `@` text) and write bit slices with brackets like `[7:0]`, `[15:8]`.
@@ -206,6 +297,9 @@ Handwritten RDL sources share compilation context in mount order; referenced typ
 3. **VSYNC shadow trigger**: Declare a `SIGNAL` row `vsync_commit` (`RDL_Props = activehigh`), then put `W:vsync_commit` in the register row's `Shadow` column (or `wbuffer_trigger=vsync_commit` in `RDL_Props`).
 4. **64-bit atomic counter**: Set `Bits = [63:0]`, `Access = CNT_RO`, `Shadow = R`, `RDL_Props = regwidth=64; accesswidth=32; field:saturate`.
 5. **Mount a multi-map third-party RAL**: Set `SourceType = RAL`, `SourcePath = ./ral/files.f`, and `TopName = pkg::block_name:apb` (colon selects the target `uvm_reg_map`).
+6. **Reverse-engineer an existing `.rdl`**: Run `csr_gen from-rdl legacy.rdl -o legacy.xlsx --force`, review the generated Excel in a browser or Excel, then run `csr_gen diff legacy.rdl legacy.xlsx --fail-on-breaking` to confirm zero ABI drift.
+
+---
 
 ## CI Integration
 
@@ -213,7 +307,14 @@ Handwritten RDL sources share compilation context in mount order; referenced typ
 - name: Lint CSR spreadsheets
   run: |
     .venv/bin/csr_gen lint hw/isp_awb.xlsx --strict --diag-format json
+
+- name: Guard against ABI-breaking register changes
+  run: |
+    git show origin/main:hw/isp_awb.rdl > /tmp/isp_awb_old.rdl
+    .venv/bin/csr_gen diff /tmp/isp_awb_old.rdl hw/isp_awb.xlsx --format md --fail-on-breaking
 ```
+
+---
 
 ## License
 

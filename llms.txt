@@ -1,0 +1,63 @@
+# csr_gen (v1.1.0)
+
+> Excel-to-SystemRDL 2.0 & PeakRDL CSR automation frontend. Compiles dual-sheet Excel specs (`block` / `map`) into SystemVerilog RTL, UVM RAL, C headers, IP-XACT, address summaries, and a single-file offline HTML datasheet with a docked 3-pane Trace Replay & Static Dump Workbench. MIT License.
+
+Repository: https://github.com/NuIIDEATH/soc_csr_gen
+Python: >=3.10 (3.12 recommended)
+
+## Documentation
+
+- [README](README.md): Overview, Quick Start, CLI Reference, Diagnostics Reference, Cookbook
+- [User Guide (EN)](docs/user-guide.md) / [用户手册 (中文)](docs/user-guide.zh-CN.md)
+- [Developer Guide (EN)](docs/developer-guide.md) / [开发文档 (中文)](docs/developer-guide.zh-CN.md)
+- [Examples Guide](examples/README.md): End-to-end `vision`, `access_demo`, `channels`, and `soc` walkthrough
+
+## CLI Commands (Exact Signatures)
+
+- `csr_gen init OUTPUT --type block|map [--module NAME] [--with-examples] [--force]`
+- `csr_gen lint INPUT [--sheet NAME] [--access-map YAML] [-D MACRO=VAL] [--strict] [--diag-format text|json]`
+- `csr_gen gen BLOCK -o DIR [--sheet NAME] [--targets rdl,rtl,html,cheader,uvm,ipxact,all] [--cpuif BUS] [--err-if-bad-addr BOOL] [--err-if-bad-rw BOOL] [--access-map YAML] [--strict] [-q] [--diag-format text|json]`
+- `csr_gen doc MAP -o DIR [--sheet NAME] [--cache-dir DIR] [--targets html,summary,rdl,cheader,uvm,ipxact,all] [-D MACRO=VAL] [--access-map YAML] [--strict] [-q] [--diag-format text|json]`
+- `csr_gen from-rdl RDL -o XLSX [--top NAME] [--module NAME] [--type auto|block|map] [--cpuif BUS] [-I PATH] [--access-map YAML] [--force] [-q] [--diag-format text|json]`
+- `csr_gen diff OLD NEW [--format text|md|json] [--fail-on-breaking] [--sheet-old S] [--sheet-new S] [--top-old T] [--top-new T] [-D MACRO=VAL] [-I PATH] [--access-map YAML] [--diag-format text|json]`
+- `csr_gen textconv XLSX [--sheet NAME]`
+- `csr_gen ref [--diag-format text|json]`
+- `csr_gen --version`
+
+Exit codes: `0` OK, `1` lint/validation/strict-warning/breaking-diff, `2` PeakRDL/compile error, `3` CLI/IO/env error.
+
+## Excel Schema Summary
+
+### Block Sheet (`@type: block`)
+- Header rows 1-8: `@type`, `@module`, `@regwidth` (`32`|`64`), `@reset` (`name`, `async_low|async_high|sync_low|sync_high`), `@cpuif`, `@err_if_bad_addr`, `@err_if_bad_rw`, `@parity`.
+- Main columns `A:K` (row 10 header, row 11+ data): `Kind | Offset | RegName | FieldName | Bits | Access | Reset | Shadow | Enum | RDL_Props | Desc`.
+- Trailing columns whose header starts with `#` or `//` are ignored. Rows starting with `#`/`//` in col `A` are comments.
+- `Kind`: `REG`, `EXT_REG`, `INTR(raw,en,...)` (aliases `INTR2`, `INTR3`, `INTR4`), `MEM`, `REGFILE`, `REGFILE(external)` (`EXT_REGFILE`), `END_REGFILE`, `RSVD` (`gap`/`razwi`/`blackbox`), `SIGNAL`, `ENUM`, `INCLUDE`, `PROP`, `BIND`.
+- 20 `Access` policies (defined in `src/csr_gen/data/access_map.yaml`): `RW`, `RW_NA`, `RW1`, `WO`, `RO`, `RO_WE`, `RO_CONST`, `RW_HW`, `W1P`, `W1C`, `W0C`, `W1S`, `RW_HWCLR`, `RC`, `RC_WE`, `CNT_INC`, `CNT_RO`, `CNT_INC_RC`, `CNT_INC_W1C`, `CNT_UPDN`.
+- INTR edges: `POS`, `NEG`, `BOTH`, `LEVEL`, `NONSTICKY`. Group props: `stride=0x8`, `suffix=R,M,H`.
+- Shadow: `W`, `R`, `W:<sig>`, `R:<sig>`, `W:<t1>; R:<t2>` (disallowed on `EXT_REG`).
+
+### Map Sheet (`@type: map`)
+- Header rows 1-3: `@type = map`, `@module`, `@desc`.
+- Main columns `A:H` (row 5 header, row 6+ data): `Kind | InstName | BaseAddr | WindowSize | SourceType | SourcePath | TopName | Desc`.
+- `Kind`: `SUBMAP`, `RSVD`, `MEM`.
+- `SourceType`: `AUTO`, `XLSX`, `RDL`, `IPXACT`, `RAL` (`.sv`/`.svh`/`.f`, `TopName` format `pkg::block:map`).
+
+## Key Source Files
+
+- Pipeline: `src/csr_gen/{loader,block_parser,map_parser,syntax,expander,validator,emitter,runner,map_runner,publish}.py`
+- Importers: `src/csr_gen/importers/{ipxact_importer,ral_importer}.py`
+- Utilities: `src/csr_gen/{rdl_to_excel,differ,textconv,template_gen,sheet_design,offline_html,config,models,diagnostics}.py`
+- Data: `src/csr_gen/data/access_map.yaml`
+- Offline HTML & Workbench templates: `src/csr_gen/templates/{instances.js,reference.js,reference.css,workbench.js,workbench.css}`
+- Verification: `.venv/bin/ruff check . && .venv/bin/pytest -q && ./examples/run.sh && uv build --offline`
+
+## Critical Gotchas for AI Agents
+
+- **Offline HTML invariant**: `src/csr_gen/templates/*.{js,css}` must stay 100% offline with zero external JS/CSS dependencies and `file://`-safe `localStorage` (`try/catch`).
+- **JS numeric safety**: Always use `BigInt` for register values and addresses in `workbench.js` / `reference.js`.
+- **PeakRDL `RegValueRegistery`**: Never call `onEncodedRegInput()` from `syncTraceBannerAndReg()`. Guard `update_field_value_testers()` with `suppressEditorHook = true`, clear `activeReg.lastDeltaBits = []`, set `activeReg.lastVal`, and call `refreshBits(true)`.
+- **SystemRDL built-in defaults**: Call `node.get_property(prop)` without `default=None` for built-in RDL properties (`sw`, `hw`, `resetsignal`, etc.) so SystemRDL semantic defaults are preserved.
+- **IP-XACT limitation**: `peakrdl-ipxact` drops `mem` nodes inside mixed `reg` + `mem` `addrmap` (`W_IPXACT_MEM_DROPPED`). Separate memories into their own `addrmap` or mount them at Map level.
+- **Excel formulas**: openpyxl does not evaluate formulas; uncached formulas fail with `E005_UNCACHED_FORMULA`.
+- **Version sync**: Keep `pyproject.toml` `version` and `src/csr_gen/__init__.py` `__version__` identical.
