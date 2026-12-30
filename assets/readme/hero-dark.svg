@@ -1,0 +1,205 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="1200" height="380" viewBox="0 0 1200 380"
+     role="img" aria-labelledby="title desc">
+  <title id="title">csr_gen — Excel-to-SystemRDL 2.0 &amp; PeakRDL CSR Automation (Dark)</title>
+  <desc id="desc">Dark-theme hero banner showing csr_gen transforming an Excel CTRL register row into a 32-bit interactive bit-field diagram and five PeakRDL outputs: RTL, UVM RAL, C Header, IP-XACT, and Offline HTML.</desc>
+
+  <defs>
+    <linearGradient id="bg-dark" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#161B22"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <pattern id="grid-dark" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#30363D" stroke-width="1" opacity="0.4"/>
+    </pattern>
+  </defs>
+
+  <!-- Base Canvas Plate -->
+  <rect x="2" y="2" width="1196" height="376" rx="22" fill="url(#bg-dark)" stroke="#30363D" stroke-width="2"/>
+  <rect x="2" y="2" width="1196" height="376" rx="22" fill="url(#grid-dark)" opacity="0.5"/>
+
+  <!-- Subtle top datasheet accent rule -->
+  <rect x="48" y="36" width="52" height="4" rx="2" fill="#58A6FF"/>
+
+  <!-- LEFT: Identity & Plain-Language Value -->
+  <g id="title-block" transform="translate(48 56)">
+    <text x="0" y="12"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="18" font-weight="600" letter-spacing="1.4" fill="#58A6FF">
+      SYSTEMRDL 2.0 · PEAKRDL FRONTEND
+    </text>
+
+    <text x="0" y="92"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif"
+          font-size="72" font-weight="800" letter-spacing="-1.5" fill="#F0F6FC">
+      csr_gen
+    </text>
+
+    <text x="0" y="142"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif"
+          font-size="24" font-weight="500" fill="#C9D1D9">
+      Author chip registers in zero-VBA Excel.
+    </text>
+    <text x="0" y="176"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif"
+          font-size="24" font-weight="500" fill="#C9D1D9">
+      Compile once to RTL, UVM, C, IP-XACT &amp; HTML.
+    </text>
+
+    <!-- Metadata pills -->
+    <g transform="translate(0 218)">
+      <rect x="0" y="0" width="98" height="36" rx="8" fill="#1C2636" stroke="#388BFD" stroke-width="1.5"/>
+      <text x="49" y="24" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="18" font-weight="700" fill="#79C0FF">v1.1.0</text>
+
+      <rect x="110" y="0" width="84" height="36" rx="8" fill="#1C2128" stroke="#30363D" stroke-width="1.5"/>
+      <text x="152" y="24" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="18" font-weight="600" fill="#E6EDF3">MIT</text>
+
+      <rect x="206" y="0" width="150" height="36" rx="8" fill="#1C2128" stroke="#30363D" stroke-width="1.5"/>
+      <text x="281" y="24" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="18" font-weight="600" fill="#E6EDF3">Python 3.10+</text>
+
+      <rect x="368" y="0" width="170" height="36" rx="8" fill="#12261E" stroke="#2EA043" stroke-width="1.5"/>
+      <text x="453" y="24" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="18" font-weight="600" fill="#56D364">Offline HTML</text>
+    </g>
+  </g>
+
+  <!-- RIGHT: Project-Native Register Bit-Field Specimen -->
+  <g id="project-proof" transform="translate(626 42)">
+    <rect x="0" y="0" width="526" height="296" rx="14" fill="#0D1117" stroke="#30363D" stroke-width="1.5"/>
+
+    <!-- Top bar: Excel source row -->
+    <rect x="18" y="18" width="490" height="44" rx="8" fill="#12261E" stroke="#238636" stroke-width="1.5"/>
+    <rect x="28" y="27" width="60" height="26" rx="5" fill="#2EA043"/>
+    <text x="58" y="46" text-anchor="middle"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="17" font-weight="800" fill="#041E0F">REG</text>
+    <text x="102" y="46"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="19" font-weight="600" fill="#7EE787">0x0000</text>
+    <text x="192" y="46"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="19" font-weight="700" fill="#F0F6FC">CTRL</text>
+    <text x="494" y="46" text-anchor="end"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="17" fill="#56D364">vision.xlsx</text>
+
+    <!-- Connector arrow -->
+    <path d="M 263 62 L 263 82" stroke="#58A6FF" stroke-width="2"/>
+    <path d="M 256 76 L 263 85 L 270 76" fill="none" stroke="#58A6FF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <!-- Bit-field ruler header -->
+    <g transform="translate(18 90)">
+      <text x="8" y="16"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="17" font-weight="600" fill="#8B949E">31</text>
+      <text x="166" y="16" text-anchor="end"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="17" font-weight="600" fill="#8B949E">5</text>
+      <text x="216" y="16" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="17" font-weight="700" fill="#E6EDF3">4</text>
+      <text x="294" y="16" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="17" font-weight="700" fill="#E6EDF3">3</text>
+      <text x="378" y="16" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="17" font-weight="700" fill="#FBBF24">2:1</text>
+      <text x="458" y="16" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="17" font-weight="700" fill="#FBBF24">0</text>
+
+      <!-- [31:5] RSVD -->
+      <rect x="0" y="24" width="174" height="58" rx="7" fill="#161B22" stroke="#30363D" stroke-width="1.5"/>
+      <text x="87" y="51" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="19" font-weight="600" fill="#8B949E">RSVD</text>
+      <text x="87" y="73" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="16" fill="#6E7681">[31:5]</text>
+
+      <!-- [4] load -->
+      <rect x="180" y="24" width="72" height="58" rx="7" fill="#13233A" stroke="#388BFD" stroke-width="1.5"/>
+      <text x="216" y="51" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="18" font-weight="700" fill="#79C0FF">load</text>
+      <text x="216" y="73" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="16" fill="#58A6FF">0</text>
+
+      <!-- [3] rst -->
+      <rect x="258" y="24" width="72" height="58" rx="7" fill="#1E1D3A" stroke="#8957E5" stroke-width="1.5"/>
+      <text x="294" y="51" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="18" font-weight="700" fill="#D2A8FF">rst</text>
+      <text x="294" y="73" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="16" fill="#A371F7">W1P</text>
+
+      <!-- [2:1] mode (changed highlight) -->
+      <rect x="336" y="24" width="84" height="58" rx="7" fill="#34220B" stroke="#D29922" stroke-width="2"/>
+      <text x="378" y="51" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="18" font-weight="700" fill="#FDE68A">mode</text>
+      <text x="378" y="73" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="16" font-weight="700" fill="#FBBF24">10</text>
+
+      <!-- [0] en (changed highlight) -->
+      <rect x="426" y="24" width="64" height="58" rx="7" fill="#34220B" stroke="#D29922" stroke-width="2"/>
+      <text x="458" y="51" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="18" font-weight="700" fill="#FDE68A">en</text>
+      <text x="458" y="73" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="16" font-weight="700" fill="#FBBF24">1</text>
+    </g>
+
+    <!-- Diff status line -->
+    <g transform="translate(18 186)">
+      <rect x="0" y="0" width="234" height="32" rx="6" fill="#2B1E0A" stroke="#9E6A03" stroke-width="1"/>
+      <text x="117" y="22" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="17" font-weight="600" fill="#FCD34D">Diff: 0x0 → 0x5</text>
+
+      <rect x="246" y="0" width="244" height="32" rx="6" fill="#13233A" stroke="#388BFD" stroke-width="1"/>
+      <text x="368" y="22" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="17" font-weight="600" fill="#79C0FF">Trace: #3 → #7</text>
+    </g>
+
+    <!-- Output targets strip -->
+    <g transform="translate(18 236)">
+      <rect x="0" y="0" width="82" height="40" rx="8" fill="#161B22" stroke="#388BFD" stroke-width="1.5"/>
+      <text x="41" y="26" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="18" font-weight="700" fill="#C9D1D9">RTL</text>
+
+      <rect x="92" y="0" width="88" height="40" rx="8" fill="#161B22" stroke="#388BFD" stroke-width="1.5"/>
+      <text x="136" y="26" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="18" font-weight="700" fill="#C9D1D9">UVM</text>
+
+      <rect x="190" y="0" width="82" height="40" rx="8" fill="#161B22" stroke="#388BFD" stroke-width="1.5"/>
+      <text x="231" y="26" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="18" font-weight="700" fill="#C9D1D9">C .h</text>
+
+      <rect x="282" y="0" width="102" height="40" rx="8" fill="#161B22" stroke="#388BFD" stroke-width="1.5"/>
+      <text x="333" y="26" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="18" font-weight="700" fill="#C9D1D9">XML</text>
+
+      <rect x="394" y="0" width="96" height="40" rx="8" fill="#12261E" stroke="#2EA043" stroke-width="1.5"/>
+      <text x="442" y="26" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="18" font-weight="700" fill="#56D364">HTML</text>
+    </g>
+  </g>
+</svg>

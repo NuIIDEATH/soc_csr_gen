@@ -1,0 +1,123 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="1200" height="350" viewBox="0 0 1200 350"
+     role="img" aria-labelledby="title desc">
+  <title id="title">csr_gen Dual-Sheet Architecture &amp; Compilation Pipeline (Light)</title>
+  <desc id="desc">Light-theme diagram showing Block and Map Excel sheets plus RDL, IP-XACT, and UVM RAL imports flowing through csr_gen validation and SystemRDL 2.0 emission into PeakRDL outputs.</desc>
+
+  <!-- Crisp light datasheet plate -->
+  <rect x="2" y="2" width="1196" height="346" rx="18" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="2"/>
+
+  <!-- Column headers -->
+  <text x="44" y="42"
+        font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+        font-size="18" font-weight="700" letter-spacing="1" fill="#475569">01 · INPUT SPECS</text>
+  <text x="408" y="42"
+        font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+        font-size="18" font-weight="700" letter-spacing="1" fill="#2563EB">02 · CSR_GEN FRONTEND</text>
+  <text x="820" y="42"
+        font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+        font-size="18" font-weight="700" letter-spacing="1" fill="#475569">03 · GENERATED OUTPUTS</text>
+
+  <!-- Column 1: Inputs -->
+  <g transform="translate(44 62)">
+    <rect x="0" y="0" width="292" height="72" rx="10" fill="#FFFFFF" stroke="#10B981" stroke-width="2"/>
+    <rect x="0" y="0" width="8" height="72" rx="4" fill="#10B981"/>
+    <text x="24" y="32"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif"
+          font-size="22" font-weight="700" fill="#0F172A">Block Sheet (.xlsx)</text>
+    <text x="24" y="57"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="18" fill="#475569">REG · INTR · MEM · RF</text>
+
+    <rect x="0" y="90" width="292" height="72" rx="10" fill="#FFFFFF" stroke="#2563EB" stroke-width="2"/>
+    <rect x="0" y="90" width="8" height="72" rx="4" fill="#2563EB"/>
+    <text x="24" y="122"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif"
+          font-size="22" font-weight="700" fill="#0F172A">SoC Map (.xlsx)</text>
+    <text x="24" y="147"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="18" fill="#475569">SUBMAP · RSVD · Windows</text>
+
+    <rect x="0" y="180" width="292" height="72" rx="10" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.5"/>
+    <text x="24" y="212"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif"
+          font-size="22" font-weight="700" fill="#0F172A">External IP Imports</text>
+    <text x="24" y="237"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="18" fill="#475569">.rdl · IP-XACT · UVM RAL</text>
+  </g>
+
+  <!-- Arrows Col 1 -> Col 2 -->
+  <g stroke="#64748B" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 336 98 L 372 98 L 372 152 L 404 152"/>
+    <path d="M 336 188 L 404 188"/>
+    <path d="M 336 278 L 372 278 L 372 224 L 404 224"/>
+    <path d="M 396 146 L 406 152 L 396 158"/>
+    <path d="M 396 182 L 406 188 L 396 194"/>
+    <path d="M 396 218 L 406 224 L 396 230"/>
+  </g>
+
+  <!-- Column 2: csr_gen Engine (light cobalt surface — no harsh black box on light page) -->
+  <g transform="translate(408 62)">
+    <rect x="0" y="0" width="336" height="196" rx="12" fill="#FFFFFF" stroke="#2563EB" stroke-width="2"/>
+    <text x="24" y="38"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif"
+          font-size="22" font-weight="700" fill="#0F172A">Validate &amp; Compile</text>
+
+    <rect x="22" y="54" width="292" height="36" rx="6" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="1"/>
+    <text x="36" y="78"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="18" font-weight="600" fill="#1E293B">1. Parse &amp; Expand IR</text>
+
+    <rect x="22" y="98" width="292" height="36" rx="6" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="1"/>
+    <text x="36" y="122"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="18" font-weight="600" fill="#1E293B">2. Static Lint (Row/Col)</text>
+
+    <rect x="22" y="142" width="292" height="36" rx="6" fill="#EFF6FF" stroke="#3B82F6" stroke-width="1.5"/>
+    <text x="36" y="166"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="18" font-weight="700" fill="#1D4ED8">3. Emit SystemRDL 2.0</text>
+
+    <!-- Round-trip / CI Utilities bar -->
+    <rect x="0" y="208" width="336" height="44" rx="8" fill="#FFFBEB" stroke="#F59E0B" stroke-width="1.5"/>
+    <text x="168" y="236" text-anchor="middle"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="18" font-weight="700" fill="#B45309">from-rdl · diff · textconv</text>
+  </g>
+
+  <!-- Arrows Col 2 -> Col 3 -->
+  <g stroke="#2563EB" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 744 116 L 782 116 L 782 89 L 816 89"/>
+    <path d="M 744 148 L 782 148 L 782 155 L 816 155"/>
+    <path d="M 744 180 L 782 180 L 782 221 L 816 221"/>
+    <path d="M 744 212 L 782 212 L 782 287 L 816 287"/>
+    <path d="M 808 83 L 818 89 L 808 95"/>
+    <path d="M 808 149 L 818 155 L 808 161"/>
+    <path d="M 808 215 L 818 221 L 808 227"/>
+    <path d="M 808 281 L 818 287 L 808 293"/>
+  </g>
+
+  <!-- Column 3: Outputs -->
+  <g transform="translate(820 62)">
+    <rect x="0" y="0" width="336" height="54" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+    <text x="20" y="34"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif"
+          font-size="20" font-weight="700" fill="#0F172A">SystemVerilog RTL + hwif.rpt</text>
+
+    <rect x="0" y="66" width="336" height="54" rx="10" fill="#ECFDF5" stroke="#10B981" stroke-width="2"/>
+    <text x="20" y="100"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif"
+          font-size="20" font-weight="700" fill="#047857">HTML + Trace Workbench</text>
+
+    <rect x="0" y="132" width="336" height="54" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+    <text x="20" y="166"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif"
+          font-size="20" font-weight="700" fill="#0F172A">UVM RAL (.sv) &amp; C Headers (.h)</text>
+
+    <rect x="0" y="198" width="336" height="54" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+    <text x="20" y="232"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif"
+          font-size="20" font-weight="700" fill="#0F172A">IP-XACT · Addr Map (.md/.csv)</text>
+  </g>
+</svg>
