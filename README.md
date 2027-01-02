@@ -6,7 +6,15 @@
   </picture>
 </p>
 
-**csr_gen** is a register generator for IP blocks and SoC address maps. It turns Excel workbooks into SystemRDL, SystemVerilog RTL, UVM register models, C headers and an offline datasheet so hardware, verification and firmware teams can work from the same register definitions. An LLM can review field definitions through a text export and check proposed changes against the register ABI.
+<p align="center">
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/Version-v1.1.0-0F766E?style=flat-square" alt="Version v1.1.0"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2563EB?style=flat-square" alt="License MIT"></a>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square" alt="Python 3.10+"></a>
+  <a href="https://systemrdl.org"><img src="https://img.shields.io/badge/SystemRDL-2.0%20%7C%20PeakRDL-6D28D9?style=flat-square" alt="SystemRDL 2.0 | PeakRDL"></a>
+  <a href="examples/output/soc/html/index.html"><img src="https://img.shields.io/badge/Offline%20HTML-Trace%20Workbench-047857?style=flat-square" alt="Offline HTML Trace Workbench"></a>
+</p>
+
+**csr_gen** generates IP registers and SoC address maps from Excel. The same register definitions produce SystemRDL, SystemVerilog RTL, UVM register models, C headers and an offline datasheet. An LLM can review the text export and flag changes to the register ABI.
 
 <p align="center"><a href="#quick-start">Quick Start</a> · <a href="#how-it-works">Workflow</a> · <a href="#working-with-an-llm">LLM</a> · <a href="#documentation">Docs</a></p>
 
@@ -311,14 +319,6 @@ csr_gen lint examples/inputs/access_demo.xlsx --strict --diag-format json
 **Verify the answer** · Writing 1 to bit 0 clears `R_W1C` at `0x20`. Reading `R_RC` at `0x30` clears its flag. For edits, request a field-by-field change list, update a workbook copy and run `csr_gen diff original.xlsx revised.xlsx --fail-on-breaking` before regeneration.
 
 ## Documentation
-
-<p align="center">
-  <a href="pyproject.toml"><img src="https://img.shields.io/badge/Version-1.1.0-0D9488?style=flat-square" alt="Version 1.1.0"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2563EB?style=flat-square" alt="License: MIT"></a>
-  <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.10+"></a>
-  <a href="https://systemrdl.org"><img src="https://img.shields.io/badge/SystemRDL-2.0%20%7C%20PeakRDL-4F46E5?style=flat-square" alt="SystemRDL 2.0 and PeakRDL"></a>
-  <a href="examples/output/soc/html/index.html"><img src="https://img.shields.io/badge/Offline%20HTML-Trace%20Workbench-059669?style=flat-square" alt="Offline HTML and Trace Workbench"></a>
-</p>
 
 | Resource | What it covers |
 | --- | --- |
