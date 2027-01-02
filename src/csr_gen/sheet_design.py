@@ -165,7 +165,7 @@ def layout_sheet(ws: Worksheet, metadata: list[tuple[str, str, str]]) -> None:
 
         legend_rows = [
             (2, "Required", "Required for this row", "FFFBEB", "1E293B", "FCD34D", False),
-            (3, "Not used", "Ignored for this Kind", "F7F8FA", "94A3B8", "E5E7EB", False),
+            (3, "Not used", "Ignored for this Kind", "E5E9F0", "64748B", "CBD5E1", False),
             (4, "Check entry", "Unexpected value in cell", "FEF2F2", "B91C1C", "F87171", False),
             (5, "# Section", "Comment / section banner", "EEF2F6", "334155", "CBD5E1", True),
         ]
@@ -185,7 +185,7 @@ def layout_sheet(ws: Worksheet, metadata: list[tuple[str, str, str]]) -> None:
         # Map right panel F1:H3 (gap E1:E3 is pure white borderless)
         map_stats = [
             ("Submaps", '=COUNTIF(A6:A505,"SUBMAP")', "Required", "FFFBEB", "1E293B", "FCD34D"),
-            ("MEM / RSVD", '=COUNTIF(A6:A505,"MEM")+COUNTIF(A6:A505,"RSVD")', "Not used", "F7F8FA", "94A3B8", "E5E7EB"),
+            ("MEM / RSVD", '=COUNTIF(A6:A505,"MEM")+COUNTIF(A6:A505,"RSVD")', "Not used", "E5E9F0", "64748B", "CBD5E1"),
             ("Total Entries", "=G1+G2", "Check entry", "FEF2F2", "B91C1C", "F87171"),
         ]
         for idx, (label, formula, leg_txt, leg_bg, leg_fg, leg_bd) in enumerate(map_stats, start=1):
@@ -354,6 +354,7 @@ def add_guide_sheet(wb, cfg: AccessMapConfig, *, is_block: bool) -> None:
             ("Secondary reset signal", "SIGNAL: soft_rst (activehigh; async) + field resetsignal=soft_rst", "A / J", "Do not repeat field_reset on secondary reset signals"),
             ("64-bit atomic counter", "Bits=[63:0], Access=CNT_RO, Shadow=R, RDL_Props=regwidth=64; accesswidth=32", "E / F / H / J", "Reading low 32 bits latches high 32 bits atomically"),
             ("4-reg interrupt group", "Kind=INTR(raw,en,stat,force), Access=POS/NEG/LEVEL/NONSTICKY", "A / F", "Expands RAW/EN/STAT/FORCE and prints wiring hints"),
+            ("Byte ordering (@endian)", "Add header row: @endian = bigendian or littleendian", "Header", "Optional addrmap byte order; DV_ENDIAN lists valid options"),
             ("Section banner", "Start col A with # or //, e.g. # === Interrupts ===", "A", "Styled as a section divider; ignored by parser"),
         ]
         for row_vals in patterns:
@@ -379,6 +380,7 @@ def add_guide_sheet(wb, cfg: AccessMapConfig, *, is_block: bool) -> None:
             ("Array instance", "InstName=u_uart[2]+=0x1000, WindowSize=8K", "B / D", "2 instances with 4KiB stride inside an 8KiB window"),
             ("Relative address offset", "BaseAddr=+64K (or blank to auto-place)", "C", "Supports 0x4000_0000, 64K, and +64K"),
             ("Select top candidate", "TopName=timer_pkg::timer_block:apb", "G", "RAL supports :map suffix to pick target uvm_reg_map"),
+            ("Byte ordering (@endian)", "Add header row: @endian = bigendian or littleendian", "Header", "Optional addrmap byte order; DV_ENDIAN lists valid options"),
             ("Section banner", "Start col A with # or //", "A", "Styled as a section divider; ignored by parser"),
         ]
         for row_vals in map_patterns:

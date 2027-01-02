@@ -152,7 +152,7 @@ def test_p1_6_template_cf_3tier_before_structural_borders(tmp_path: Path):
                 has_border = bool(rule.dxf and rule.dxf.border)
                 if sq == target_sq and fill_rgb == "FEF2F2":
                     err_prios.append(rule.priority)
-                if sq == target_sq and fill_rgb == "F7F8FA":
+                if sq == target_sq and fill_rgb == "E5E9F0":
                     mask_stop_flags.append(bool(rule.stopIfTrue))
                 if sq == border_sq and has_border and not fill_rgb:
                     struct_border_prios.append(rule.priority)

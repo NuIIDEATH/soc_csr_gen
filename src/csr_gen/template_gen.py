@@ -40,6 +40,7 @@ BLOCK_KIND_OPTIONS = [
 ]
 
 SHADOW_OPTIONS = ["W", "R"]
+ENDIAN_OPTIONS = ["bigendian", "littleendian"]
 MAP_KIND_OPTIONS = ["SUBMAP", "RSVD", "MEM"]
 SRC_TYPE_OPTIONS = ["AUTO", "XLSX", "RDL", "IPXACT", "RAL"]
 
@@ -51,8 +52,8 @@ _ERR_BORDER = Border(
     top=Side(style="thin", color="F87171"),
     bottom=Side(style="thin", color="F87171"),
 )
-_MASK_FILL = PatternFill(start_color="F7F8FA", end_color="F7F8FA", fill_type="solid")
-_MASK_FONT = Font(name=FONT_UI, color="CBD5E1")
+_MASK_FILL = PatternFill(start_color="E5E9F0", end_color="E5E9F0", fill_type="solid")
+_MASK_FONT = Font(name=FONT_UI, color="94A3B8")
 _REQ_FILL = PatternFill(start_color="FFFBEB", end_color="FFFBEB", fill_type="solid")
 _REQ_BORDER = Border(
     left=Side(style="thin", color="FCD34D"),
@@ -239,6 +240,7 @@ def generate_block_template(
     _register_dropdown_list(wb, dd, 9, "DV_MEM_ACCESS", list(cfg.mem_access.keys()))
     _register_dropdown_list(wb, dd, 10, "DV_SHADOW", SHADOW_OPTIONS)
     _register_dropdown_list(wb, dd, 11, "DV_EMPTY", [""])
+    _register_dropdown_list(wb, dd, 12, "DV_ENDIAN", ENDIAN_OPTIONS)
 
     # Row 1-8 metadata header
     meta_rows = [
@@ -288,6 +290,20 @@ def generate_block_template(
         ws.add_data_validation(dv)
         dv.add(sqref)
 
+    def add_mask_dv(sqref: str, allow_formula: str) -> None:
+        dv = DataValidation(
+            type="custom",
+            formula1=allow_formula,
+            allow_blank=True,
+            errorStyle="warning",
+            showErrorMessage=True,
+            errorTitle="Not used for this row",
+            error="This cell is masked for the current Kind / Field / Access and will be ignored. Clear it or continue only if intentional.",
+            showInputMessage=False,
+        )
+        ws.add_data_validation(dv)
+        dv.add(sqref)
+
     add_dv("B1", "=DV_BLOCK_TYPE", "stop")
     add_dv("B3", "=DV_REGWIDTH", "stop")
     add_dv("C4", "=DV_RST_STYLE", "stop")
@@ -302,37 +318,76 @@ def generate_block_template(
     )
     add_dv(
         "F11:F1510",
-        '=IF(LEFT($Z11,4)="INTR",DV_INTR_EDGE,IF($Z11="MEM",DV_MEM_ACCESS,IF(OR($Z11="REG",$Z11="EXT_REG",$Z11=""),DV_FIELD_ACCESS,DV_EMPTY)))',
+        '=IF($Z11="MEM",DV_MEM_ACCESS,IF(OR(AND($D11="",OR($A11<>"",$C11<>"")),TRIM($D11)="rsvd",TRIM($D11)="reserved",TRIM($D11)="-"),DV_EMPTY,IF(LEFT($Z11,4)="INTR",DV_INTR_EDGE,IF(OR($Z11="REG",$Z11="EXT_REG",$Z11=""),DV_FIELD_ACCESS,DV_EMPTY))))',
         "information",
         prompt_title="Access",
         prompt="Field policy (RW, RO, W1C, RW1, CNT_RO...), INTR edge (POS/NEG/LEVEL/NONSTICKY), or MEM (RW/RO/WO). See Guide tab.",
     )
     add_dv(
         "H11:H1510",
-        "=DV_SHADOW",
+        '=IF(AND($Z11="REG",OR($A11<>"",$C11<>"")),DV_SHADOW,DV_EMPTY)',
         "information",
         prompt_title="Shadow",
-        prompt="Select W or R, or type W:<trigger> / R:<trigger> (e.g. W:vsync_commit).",
+        prompt="Available on REG first rows: select W or R, or type W:<trigger> / R:<trigger> (e.g. W:vsync_commit).",
     )
 
-    # 4-layer Conditional formatting (Row 11:1510), all gated by COUNTA($A11:$K11)>0
+    # Interactive warning-level DataValidations on free-text masked columns (kept <= 255 chars for Excel OOXML)
+    add_mask_dv(
+        "B11:B1510",
+        '=NOT(OR(AND($A11="",$C11="",$Z11<>""),$Z11="END_REGFILE",$Z11="SIGNAL",$Z11="ENUM",$Z11="INCLUDE",$Z11="PROP",$Z11="BIND"))',
+    )
+    add_mask_dv(
+        "C11:C1510",
+        '=NOT(OR(AND($A11="",$C11="",$Z11<>""),$Z11="END_REGFILE",$Z11="PROP",$Z11="BIND"))',
+    )
+    add_mask_dv(
+        "D11:D1510",
+        '=OR($Z11="",$Z11="REG",$Z11="EXT_REG",LEFT($Z11,4)="INTR",$Z11="ENUM")',
+    )
+    add_mask_dv(
+        "E11:E1510",
+        '=OR($Z11="",$Z11="MEM",LEFT($Z11,4)="RSVD",AND(OR($Z11="REG",$Z11="EXT_REG",LEFT($Z11,4)="INTR"),OR($D11<>"",AND($A11="",$C11=""))))',
+    )
+    forbid_reset_names = [k for k, spec in cfg.field_access.items() if spec.reset_policy == "forbidden"]
+    forbid_dv_clause = "".join(f',TRIM($F11)<>"{k}"' for k in forbid_reset_names)
+    g_dv_base = '=OR($Z11="",AND(OR($Z11="REG",$Z11="EXT_REG",LEFT($Z11,4)="INTR",$Z11="ENUM"),OR($D11<>"",AND($A11="",$C11="")),TRIM($D11)<>"rsvd",TRIM($D11)<>"reserved",TRIM($D11)<>"-"'
+    g_dv_formula = f"{g_dv_base}{forbid_dv_clause}))"
+    if len(g_dv_formula) > 255:
+        g_dv_formula = f"{g_dv_base}))"
+    add_mask_dv("G11:G1510", g_dv_formula)
+    add_mask_dv(
+        "I11:I1510",
+        '=OR($Z11="",AND(OR($Z11="REG",$Z11="EXT_REG"),OR($D11<>"",AND($A11="",$C11="")),TRIM($D11)<>"rsvd",TRIM($D11)<>"reserved",TRIM($D11)<>"-"))',
+    )
+    add_mask_dv(
+        "J11:J1510",
+        '=NOT(OR($Z11="END_REGFILE",LEFT($Z11,4)="RSVD",$Z11="ENUM",$Z11="INCLUDE",AND($A11="",$C11="",OR(TRIM($D11)="rsvd",TRIM($D11)="reserved",TRIM($D11)="-"))))',
+    )
+
+    # 5-layer Conditional formatting (Row 11:1510), all gated by COUNTA($A11:$K11)>0
     active_gate = 'COUNTA($A11:$K11)>0,LEFT(TRIM($A11),1)<>"#",LEFT(TRIM($A11),2)<>"//"'
     rf_cond = 'LEFT($Z11,7)="REGFILE",$Z11="EXT_REGFILE"'
+    hdr_no_field = 'AND($D11="",OR($A11<>"",$C11<>""))'
     forbid_reset_acc = [
         f'UPPER(TRIM($F11))="{k.upper()}"'
         for k, spec in cfg.field_access.items()
         if spec.reset_policy == "forbidden"
     ]
     forbid_reset_expr = ",".join(forbid_reset_acc) if forbid_reset_acc else "FALSE"
+    zero_only_acc = [
+        f'UPPER(TRIM($F11))="{k.upper()}"'
+        for k, spec in cfg.field_access.items()
+        if spec.reset_policy == "zero_only"
+    ]
     raw_masks = {
         "B": 'OR(AND($A11="",$C11="",$Z11<>""),$Z11="END_REGFILE",$Z11="SIGNAL",$Z11="ENUM",$Z11="INCLUDE",$Z11="PROP",$Z11="BIND")',
         "C": 'OR(AND($A11="",$C11="",$Z11<>""),$Z11="END_REGFILE",$Z11="PROP",$Z11="BIND")',
         "D": f'OR($Z11="MEM",{rf_cond},$Z11="END_REGFILE",LEFT($Z11,4)="RSVD",$Z11="SIGNAL",$Z11="INCLUDE",$Z11="PROP",$Z11="BIND")',
-        "E": f'OR({rf_cond},$Z11="END_REGFILE",$Z11="SIGNAL",$Z11="ENUM",$Z11="INCLUDE",$Z11="PROP",$Z11="BIND")',
-        "F": f'OR({rf_cond},$Z11="END_REGFILE",LEFT($Z11,4)="RSVD",$Z11="SIGNAL",$Z11="ENUM",$Z11="INCLUDE",$Z11="PROP",$Z11="BIND",LOWER(TRIM($D11))="rsvd",LOWER(TRIM($D11))="reserved",TRIM($D11)="-")',
-        "G": f'OR($Z11="MEM",{rf_cond},$Z11="END_REGFILE",LEFT($Z11,4)="RSVD",$Z11="SIGNAL",$Z11="INCLUDE",$Z11="PROP",$Z11="BIND",{forbid_reset_expr},LOWER(TRIM($D11))="rsvd",LOWER(TRIM($D11))="reserved",TRIM($D11)="-")',
+        "E": f'OR({rf_cond},$Z11="END_REGFILE",$Z11="SIGNAL",$Z11="ENUM",$Z11="INCLUDE",$Z11="PROP",$Z11="BIND",AND({hdr_no_field},OR($Z11="REG",$Z11="EXT_REG",LEFT($Z11,4)="INTR")))',
+        "F": f'OR({rf_cond},$Z11="END_REGFILE",LEFT($Z11,4)="RSVD",$Z11="SIGNAL",$Z11="ENUM",$Z11="INCLUDE",$Z11="PROP",$Z11="BIND",LOWER(TRIM($D11))="rsvd",LOWER(TRIM($D11))="reserved",TRIM($D11)="-",AND({hdr_no_field},OR($Z11="REG",$Z11="EXT_REG",LEFT($Z11,4)="INTR")))',
+        "G": f'OR($Z11="MEM",{rf_cond},$Z11="END_REGFILE",LEFT($Z11,4)="RSVD",$Z11="SIGNAL",$Z11="INCLUDE",$Z11="PROP",$Z11="BIND",{forbid_reset_expr},LOWER(TRIM($D11))="rsvd",LOWER(TRIM($D11))="reserved",TRIM($D11)="-",AND({hdr_no_field},OR($Z11="REG",$Z11="EXT_REG",LEFT($Z11,4)="INTR",$Z11="ENUM")))',
         "H": f'OR(AND($A11="",$C11="",$Z11<>""),$Z11="EXT_REG",LEFT($Z11,4)="INTR",$Z11="MEM",{rf_cond},$Z11="END_REGFILE",LEFT($Z11,4)="RSVD",$Z11="SIGNAL",$Z11="ENUM",$Z11="INCLUDE",$Z11="PROP",$Z11="BIND")',
-        "I": f'OR(LEFT($Z11,4)="INTR",$Z11="MEM",{rf_cond},$Z11="END_REGFILE",LEFT($Z11,4)="RSVD",$Z11="SIGNAL",$Z11="ENUM",$Z11="INCLUDE",$Z11="PROP",$Z11="BIND",LOWER(TRIM($D11))="rsvd",LOWER(TRIM($D11))="reserved",TRIM($D11)="-")',
+        "I": f'OR(LEFT($Z11,4)="INTR",$Z11="MEM",{rf_cond},$Z11="END_REGFILE",LEFT($Z11,4)="RSVD",$Z11="SIGNAL",$Z11="ENUM",$Z11="INCLUDE",$Z11="PROP",$Z11="BIND",LOWER(TRIM($D11))="rsvd",LOWER(TRIM($D11))="reserved",TRIM($D11)="-",AND({hdr_no_field},OR($Z11="REG",$Z11="EXT_REG")))',
         "J": 'OR($Z11="END_REGFILE",LEFT($Z11,4)="RSVD",$Z11="ENUM",$Z11="INCLUDE",AND($A11="",$C11="",OR(LOWER(TRIM($D11))="rsvd",LOWER(TRIM($D11))="reserved",TRIM($D11)="-")))',
     }
     req_reset_acc = [
@@ -344,8 +399,8 @@ def generate_block_template(
     raw_reqs = {
         "C": 'AND($A11<>"",$Z11<>"END_REGFILE",$Z11<>"PROP",$Z11<>"BIND")',
         "D": 'AND($A11="",$C11="",$Z11<>"",OR($Z11="REG",$Z11="EXT_REG",LEFT($Z11,4)="INTR",$Z11="ENUM"))',
-        "E": 'OR(AND($D11<>"",OR($Z11="REG",$Z11="EXT_REG",LEFT($Z11,4)="INTR")),LEFT($Z11,4)="RSVD")',
-        "F": 'AND($D11<>"",LOWER(TRIM($D11))<>"rsvd",LOWER(TRIM($D11))<>"reserved",TRIM($D11)<>"-",OR($Z11="REG",$Z11="EXT_REG"))',
+        "E": 'OR(AND($D11<>"",OR($Z11="REG",$Z11="EXT_REG",LEFT($Z11,4)="INTR")),$Z11="MEM",LEFT($Z11,4)="RSVD")',
+        "F": 'OR($Z11="MEM",AND($D11<>"",LOWER(TRIM($D11))<>"rsvd",LOWER(TRIM($D11))<>"reserved",TRIM($D11)<>"-",OR($Z11="REG",$Z11="EXT_REG",LEFT($Z11,4)="INTR")))',
         "G": f'OR(AND($D11<>"",$Z11="ENUM"),{req_reset_expr})',
         "J": 'OR($Z11="PROP",$Z11="BIND")',
     }
@@ -366,6 +421,23 @@ def generate_block_template(
     )
     # Layer 2: 3-tier error / mask / required rules (before structural borders so red/amber 4-side borders stay intact)
     for col_l in ("B", "C", "D", "E", "F", "G", "H", "I", "J"):
+        if col_l == "G" and zero_only_acc:
+            zero_only_err = (
+                f'AND({active_gate},OR($Z11="REG",$Z11="EXT_REG"),$D11<>"",'
+                f'OR({",".join(zero_only_acc)}),G11<>"",'
+                'NOT(OR(LOWER(TRIM(G11))="0",LOWER(TRIM(G11))="0x0",LOWER(TRIM(G11))="0x00",'
+                'LOWER(TRIM(G11))="\'0",LOWER(TRIM(G11))="1\'b0",LOWER(TRIM(G11))="1\'h0",LOWER(TRIM(G11))="1\'d0")))'
+            )
+            prio = _add_cf_rule(
+                ws,
+                "G11:G1510",
+                zero_only_err,
+                prio,
+                fill=_ERR_FILL,
+                font=_ERR_FONT,
+                border=_ERR_BORDER,
+                stop_if_true=True,
+            )
         prio = _apply_3tier_cf(
             ws,
             f"{col_l}11:{col_l}1510",
@@ -498,6 +570,7 @@ def generate_map_template(
     _register_dropdown_list(wb, dd, 2, "DV_MAP_KIND", MAP_KIND_OPTIONS)
     _register_dropdown_list(wb, dd, 3, "DV_SRC_TYPE", SRC_TYPE_OPTIONS)
     _register_dropdown_list(wb, dd, 4, "DV_EMPTY", [""])
+    _register_dropdown_list(wb, dd, 5, "DV_ENDIAN", ENDIAN_OPTIONS)
 
     meta_rows = [
         ("@type", "map", "Address map sheet"),
@@ -527,6 +600,20 @@ def generate_map_template(
         ws.add_data_validation(dv)
         dv.add(sqref)
 
+    def add_mask_dv(sqref: str, allow_formula: str) -> None:
+        dv = DataValidation(
+            type="custom",
+            formula1=allow_formula,
+            allow_blank=True,
+            errorStyle="warning",
+            showErrorMessage=True,
+            errorTitle="Not used for this row",
+            error="This cell is masked for the current Kind / SourceType and will be ignored. Clear it or continue only if intentional.",
+            showInputMessage=False,
+        )
+        ws.add_data_validation(dv)
+        dv.add(sqref)
+
     add_dv("B1", "=DV_MAP_TYPE", "stop")
     add_dv(
         "A6:A505",
@@ -541,6 +628,11 @@ def generate_map_template(
         "stop",
         prompt_title="SourceType",
         prompt="AUTO detects by extension, or explicitly choose XLSX / RDL / IPXACT / RAL.",
+    )
+    add_mask_dv("F6:F505", '=NOT(OR(TRIM($A6)="RSVD",TRIM($A6)="MEM"))')
+    add_mask_dv(
+        "G6:G505",
+        '=NOT(OR(TRIM($A6)="RSVD",TRIM($A6)="MEM",TRIM($E6)="XLSX",AND(OR($E6="",TRIM($E6)="AUTO"),RIGHT(TRIM($F6),5)=".xlsx")))',
     )
 
     prio = 1
@@ -558,12 +650,14 @@ def generate_map_template(
     )
     # Layer 2: 3-tier error / mask / required rules (before structural borders so red/amber 4-side borders stay intact)
     prio = _apply_3tier_cf(ws, "A6:A505", None, 'COUNTA($B6:$H6)>0', "A6", prio)
+    map_masks = {
+        "E": f'AND({map_active},OR(UPPER(TRIM($A6))="RSVD",UPPER(TRIM($A6))="MEM"))',
+        "F": f'AND({map_active},OR(UPPER(TRIM($A6))="RSVD",UPPER(TRIM($A6))="MEM"))',
+        "G": f'AND({map_active},OR(UPPER(TRIM($A6))="RSVD",UPPER(TRIM($A6))="MEM",UPPER(TRIM($E6))="XLSX",AND(OR($E6="",UPPER(TRIM($E6))="AUTO"),RIGHT(LOWER(TRIM($F6)),5)=".xlsx")))',
+    }
     for col_l in ("E", "F", "G"):
-        mask_f = 'OR(UPPER(TRIM($A6))="RSVD",UPPER(TRIM($A6))="MEM")'
-        if col_l == "F":
-            prio = _apply_3tier_cf(ws, f"{col_l}6:{col_l}505", mask_f, 'UPPER(TRIM($A6))="SUBMAP"', f"{col_l}6", prio)
-        else:
-            prio = _apply_3tier_cf(ws, f"{col_l}6:{col_l}505", mask_f, None, f"{col_l}6", prio)
+        req_f = f'AND({map_active},UPPER(TRIM($A6))="SUBMAP")' if col_l == "F" else None
+        prio = _apply_3tier_cf(ws, f"{col_l}6:{col_l}505", map_masks[col_l], req_f, f"{col_l}6", prio)
     for col_l in ("B", "D"):
         prio = _apply_3tier_cf(
             ws,
