@@ -10,6 +10,9 @@ addrmap {{ block.name }} {
 {% endif %}
     default regwidth = {{ block.regwidth }};
     default accesswidth = {{ block.regwidth }};
+{% if block.endian %}
+    {{ block.endian }};
+{% endif %}
 {% if block.parity %}
     default paritycheck = true;
 {% endif %}

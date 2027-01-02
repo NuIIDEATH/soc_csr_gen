@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import difflib
+from typing import Literal
 
 from .config import AccessMapConfig
 from .diagnostics import DiagnosticBag, SourceLoc
@@ -46,6 +47,7 @@ VALID_BLOCK_HEADERS = (
     "@err_if_bad_addr",
     "@err_if_bad_rw",
     "@parity",
+    "@endian",
 )
 
 VALID_CPUIFS = (
@@ -331,6 +333,21 @@ def parse_block_sheet(
         if "@parity" in hd
         else False
     )
+    endian: Literal["bigendian", "littleendian"] | None = None
+    if "@endian" in hd:
+        end_raw = hd["@endian"][0].strip().lower()
+        if end_raw == "":
+            endian = None
+        elif end_raw in ("bigendian", "littleendian"):
+            endian = end_raw  # type: ignore[assignment]
+        else:
+            bag.error(
+                "E001_BAD_HEADER",
+                hd["@endian"][2],
+                f"@endian 取值 '{hd['@endian'][0]}' 非法。",
+                raw_value=hd["@endian"][0],
+                hint="合法值: bigendian, littleendian（或留空）。",
+            )
 
     block = BlockIR(
         loc=mod_entry[2],
@@ -343,6 +360,7 @@ def parse_block_sheet(
         err_if_bad_addr=err_if_bad_addr,
         err_if_bad_rw=err_if_bad_rw,
         parity=parity,
+        endian=endian,
     )
 
     scope_stack: list[list[ScopeItem]] = [block.children]

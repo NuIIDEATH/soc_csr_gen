@@ -3,13 +3,14 @@ from __future__ import annotations
 import difflib
 import math
 from pathlib import Path
+from typing import Literal
 
 from .diagnostics import DiagnosticBag, SourceLoc
 from .loader import SheetData
 from .models import MapEntry, MapIR
 from .syntax import SV_KEYWORDS, is_valid_ident, is_valid_module_ident, parse_offset, parse_regname, parse_size
 
-VALID_MAP_HEADERS = ("@type", "@module", "@desc")
+VALID_MAP_HEADERS = ("@type", "@module", "@desc", "@endian")
 VALID_MAP_KINDS = ("SUBMAP", "RSVD", "MEM")
 VALID_SRC_TYPES = ("AUTO", "XLSX", "RDL", "IPXACT", "RAL")
 
@@ -71,7 +72,23 @@ def parse_map_sheet(sheet: SheetData, bag: DiagnosticBag) -> MapIR | None:
     d_entry = hd.get("@desc")
     mod_desc = d_entry[0] if d_entry else ""
 
-    map_ir = MapIR(loc=m_entry[2], name=mod_name, desc=mod_desc)
+    endian: Literal["bigendian", "littleendian"] | None = None
+    if "@endian" in hd:
+        end_raw = hd["@endian"][0].strip().lower()
+        if end_raw == "":
+            endian = None
+        elif end_raw in ("bigendian", "littleendian"):
+            endian = end_raw  # type: ignore[assignment]
+        else:
+            bag.error(
+                "E001_BAD_HEADER",
+                hd["@endian"][2],
+                f"@endian 取值 '{hd['@endian'][0]}' 非法。",
+                raw_value=hd["@endian"][0],
+                hint="合法值: bigendian, littleendian（或留空）。",
+            )
+
+    map_ir = MapIR(loc=m_entry[2], name=mod_name, desc=mod_desc, endian=endian)
 
     prev_end = 0
     seen_insts: dict[str, SourceLoc] = {}

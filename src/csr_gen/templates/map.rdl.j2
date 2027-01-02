@@ -4,6 +4,9 @@ addrmap {{ map_ir.name }} {
 {% if map_ir.desc %}
     desc = "{{ esc(map_ir.desc) }}";
 {% endif %}
+{% if map_ir.endian %}
+    {{ map_ir.endian }};
+{% endif %}
 {% for item in items %}
     {{ src_marker(item.loc, item.inst_name) }}
 {% if item.kind == "SUBMAP" %}

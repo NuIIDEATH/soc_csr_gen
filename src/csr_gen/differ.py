@@ -203,6 +203,69 @@ def _escape_md_code(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", " ").replace("|", "\\|").replace("`", "'")
 
 
+def _format_swwe_policy(field: FieldNode, top_prefix: str) -> str | None:
+    """Normalize software write-enable gating (presence, effective polarity, and binding target)."""
+    parts: list[str] = []
+    for prop, polarity in (("swwe", "activehigh"), ("swwel", "activelow")):
+        val = _get_builtin_prop(field, prop)
+        if val is None or val is False:
+            continue
+        target = "true" if val is True else _format_rdl_prop_val(val, top_prefix)
+        parts.append(f"{prop}({polarity})={target}")
+    return "; ".join(parts) if parts else None
+
+
+def _explicit_endian(node: AddrmapNode) -> str | None:
+    is_big = bool(_get_builtin_prop(node, "bigendian"))
+    is_little = bool(_get_builtin_prop(node, "littleendian"))
+    if is_big and is_little:
+        return "bigendian+littleendian"
+    if is_big:
+        return "bigendian"
+    if is_little:
+        return "littleendian"
+    return None
+
+
+def _diff_addrmap_endian(
+    path: str,
+    old_am: AddrmapNode,
+    new_am: AddrmapNode,
+    old_inherited: str | None,
+    new_inherited: str | None,
+    items: list[DiffItem],
+) -> tuple[str | None, str | None]:
+    o_exp = _explicit_endian(old_am)
+    n_exp = _explicit_endian(new_am)
+    o_eff = o_exp if o_exp is not None else old_inherited
+    n_eff = n_exp if n_exp is not None else new_inherited
+    if o_eff != n_eff:
+        items.append(
+            DiffItem(
+                severity="BREAKING",
+                category="addrmap_endianness_changed",
+                path=path,
+                field=None,
+                old_val=o_eff or "unspecified",
+                new_val=n_eff or "unspecified",
+                message=f"Addrmap '{path}' effective endianness changed ({o_eff or 'unspecified'} -> {n_eff or 'unspecified'}).",
+            )
+        )
+    elif o_exp != n_exp:
+        items.append(
+            DiffItem(
+                severity="BREAKING",
+                category="addrmap_explicit_endianness_changed",
+                path=path,
+                field=None,
+                old_val=o_exp or "inherited",
+                new_val=n_exp or "inherited",
+                message=f"Addrmap '{path}' explicit endianness changed ({o_exp or 'inherited'} -> {n_exp or 'inherited'}).",
+            )
+        )
+    return o_eff, n_eff
+
+
 def _diff_fields(path: str, old_reg: RegNode, new_reg: RegNode, old_top: str, new_top: str, items: list[DiffItem]) -> None:
     old_fields = {f.inst_name: f for f in old_reg.fields()}
     new_fields = {f.inst_name: f for f in new_reg.fields()}
@@ -268,6 +331,21 @@ def _diff_fields(path: str, old_reg: RegNode, new_reg: RegNode, old_top: str, ne
                         message=f"Field '{path}.{fname}' {prop_key} changed ({os_v} -> {ns_v}).",
                     )
                 )
+
+        o_swwe = _format_swwe_policy(of, old_top)
+        n_swwe = _format_swwe_policy(nf, new_top)
+        if o_swwe != n_swwe:
+            items.append(
+                DiffItem(
+                    severity="BREAKING",
+                    category="field_swwe_changed",
+                    path=path,
+                    field=fname,
+                    old_val=o_swwe,
+                    new_val=n_swwe,
+                    message=f"Field '{path}.{fname}' software write-enable changed ({o_swwe} -> {n_swwe}).",
+                )
+            )
 
         o_rst = _get_builtin_prop(of, "reset")
         n_rst = _get_builtin_prop(nf, "reset")
@@ -372,7 +450,17 @@ def _diff_doc_props(path: str, fname: str | None, old_n: Node, new_n: Node, item
             )
 
 
-def _diff_scope(prefix: str, old_node: Node, new_node: Node, old_top: str, new_top: str, items: list[DiffItem]) -> None:
+def _diff_scope(
+    prefix: str,
+    old_node: Node,
+    new_node: Node,
+    old_top: str,
+    new_top: str,
+    items: list[DiffItem],
+    *,
+    old_endian: str | None = None,
+    new_endian: str | None = None,
+) -> None:
     old_ch = _rel_children(old_node)
     new_ch = _rel_children(new_node)
 
@@ -549,9 +637,12 @@ def _diff_scope(prefix: str, old_node: Node, new_node: Node, old_top: str, new_t
                     )
                 )
             _diff_doc_props(path, None, oc, nc, items)
-            _diff_scope(path, oc, nc, old_top, new_top, items)
+            _diff_scope(path, oc, nc, old_top, new_top, items, old_endian=old_endian, new_endian=new_endian)
         else:
-            if isinstance(oc, RegfileNode) and isinstance(nc, RegfileNode) and oc.external != nc.external:
+            ch_o_end, ch_n_end = old_endian, new_endian
+            if isinstance(oc, AddrmapNode) and isinstance(nc, AddrmapNode):
+                ch_o_end, ch_n_end = _diff_addrmap_endian(path, oc, nc, old_endian, new_endian, items)
+            elif isinstance(oc, RegfileNode) and isinstance(nc, RegfileNode) and oc.external != nc.external:
                 items.append(
                     DiffItem(
                         severity="BREAKING",
@@ -564,7 +655,7 @@ def _diff_scope(prefix: str, old_node: Node, new_node: Node, old_top: str, new_t
                     )
                 )
             _diff_doc_props(path, None, oc, nc, items)
-            _diff_scope(path, oc, nc, old_top, new_top, items)
+            _diff_scope(path, oc, nc, old_top, new_top, items, old_endian=ch_o_end, new_endian=ch_n_end)
 
     for name, nc in new_ch.items():
         if name not in old_ch:
@@ -585,7 +676,10 @@ def _diff_scope(prefix: str, old_node: Node, new_node: Node, old_top: str, new_t
 
 def diff_roots(old_root: RootNode, new_root: RootNode) -> list[DiffItem]:
     items: list[DiffItem] = []
-    _diff_scope("", old_root.top, new_root.top, old_root.top.get_path(), new_root.top.get_path(), items)
+    old_top_path = old_root.top.get_path()
+    new_top_path = new_root.top.get_path()
+    o_end, n_end = _diff_addrmap_endian(old_top_path, old_root.top, new_root.top, None, None, items)
+    _diff_scope("", old_root.top, new_root.top, old_top_path, new_top_path, items, old_endian=o_end, new_endian=n_end)
     return items
 
 

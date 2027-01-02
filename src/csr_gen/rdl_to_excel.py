@@ -255,6 +255,27 @@ def _is_map_like(top: AddrmapNode) -> bool:
     return has_submap and not has_block_item
 
 
+def _extract_addrmap_endian(
+    node: AddrmapNode,
+    bag: DiagnosticBag,
+    src_loc: SourceLoc,
+) -> tuple[str | None, bool]:
+    is_big = bool(node.get_property("bigendian"))
+    is_little = bool(node.get_property("littleendian"))
+    if is_big and is_little:
+        bag.error(
+            "E502_IMPORT_FAILED",
+            src_loc,
+            f"addrmap '{node.get_path()}' 同时声明 bigendian 与 littleendian，无法无损导出。",
+        )
+        return None, False
+    if is_big:
+        return "bigendian", True
+    if is_little:
+        return "littleendian", True
+    return None, True
+
+
 def _build_block_rows(
     top: AddrmapNode,
     cfg: AccessMapConfig,
@@ -263,10 +284,14 @@ def _build_block_rows(
     global_parity: bool,
     bag: DiagnosticBag,
     src_loc: SourceLoc,
+    *,
+    top_endian: str | None = None,
 ) -> list[list[str]]:
     rows: list[list[str]] = []
     binds: list[str] = []
     root_prefix = top.get_path()
+    if top_endian:
+        rows.append(["PROP", "", "", "", "", "", "", "", "", f"{top_endian};", ""])
 
     # Count enum usage so shared enums or enums with member descriptions become named ENUM blocks
     enum_uses: Counter[type[UserEnum]] = Counter()
@@ -564,7 +589,18 @@ def _build_map_rows(
             win_str = f"0x{_calc_map_window_size(ch):X}"
             desc = (ch.get_property("desc", default="") or "").strip()
             orig_def = getattr(ch.inst, "original_def", None)
-            if not getattr(orig_def, "type_name", None):
+            orig_props = getattr(orig_def, "properties", None) or {}
+            is_inline = not getattr(orig_def, "type_name", None)
+            for ep in ("bigendian", "littleendian"):
+                inst_val = bool(ch.get_property(ep))
+                def_val = bool(orig_props.get(ep, False))
+                if inst_val != def_val or (is_inline and inst_val):
+                    bag.error(
+                        "E502_IMPORT_FAILED",
+                        src_loc,
+                        f"无法无损导出端序属性 '{ch.get_path()}->{ep}' = {str(inst_val).lower()}；Map SUBMAP 无法表达实例级或匿名内联端序，请将其声明在独立具名 addrmap 定义中。",
+                    )
+            if is_inline:
                 bag.warn(
                     "W008_INLINE_SUBMAP",
                     src_loc,
@@ -697,10 +733,18 @@ def convert_rdl_to_excel(
             f"顶层名 '{mod_name}' 不符合模块命名约束 ({mod_err})。",
         )
 
+    src_loc = SourceLoc(file=str(src), row=1)
+    top_endian, endian_ok = _extract_addrmap_endian(top, bag, src_loc)
+    if not endian_ok:
+        return 1, bag, {}
+
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="csr_from_rdl_") as td:
         tmp_xlsx = Path(td) / out.name
         if eff_type == "map":
+            rows = _build_map_rows(top, out.resolve().parent, src.resolve(), bag, src_loc)
+            if bag.has_errors():
+                return 1, bag, {}
             generate_map_template(tmp_xlsx, module_name=mod_name, overwrite=True)
             wb = load_workbook_checked(tmp_xlsx)
             try:
@@ -708,7 +752,11 @@ def convert_rdl_to_excel(
                 top_desc = (top.get_property("desc", default="") or "").strip()
                 if top_desc:
                     _write_str_cell(ws, 3, 2, top_desc)
-                rows = _build_map_rows(top, out.resolve().parent, src.resolve(), bag, SourceLoc(file=str(src), row=1))
+                if top_endian:
+                    _write_str_cell(ws, 4, 1, "@endian")
+                    _write_str_cell(ws, 4, 2, top_endian)
+                    _write_str_cell(ws, 4, 3, "Explicit addrmap endianness")
+                    ws.row_dimensions[4].height = 20
                 for idx, vals in enumerate(rows):
                     for c, v in enumerate(vals, start=1):
                         if v != "":
@@ -719,6 +767,11 @@ def convert_rdl_to_excel(
             return 0, bag, {"module": mod_name, "type": "map", "rows": len(rows), "output": str(out)}
 
         default_rw, default_rst, global_parity = _collect_block_stats(top)
+        rows = _build_block_rows(
+            top, cfg, default_rw, default_rst, global_parity, bag, src_loc, top_endian=top_endian
+        )
+        if bag.has_errors():
+            return 1, bag, {}
         generate_block_template(tmp_xlsx, module_name=mod_name, overwrite=True)
         wb = load_workbook_checked(tmp_xlsx)
         try:
@@ -736,9 +789,6 @@ def convert_rdl_to_excel(
             _write_str_cell(ws, 5, 2, cpuif.strip().lower())
             _write_str_cell(ws, 8, 2, "true" if global_parity else "false")
 
-            rows = _build_block_rows(
-                top, cfg, default_rw, default_rst, global_parity, bag, SourceLoc(file=str(src), row=1)
-            )
             for idx, vals in enumerate(rows):
                 for c, v in enumerate(vals, start=1):
                     if v != "":

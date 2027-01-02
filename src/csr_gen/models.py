@@ -198,6 +198,7 @@ class BlockIR(BaseModel):
     err_if_bad_addr: bool = False
     err_if_bad_rw: bool = False
     parity: bool = False
+    endian: Literal["bigendian", "littleendian"] | None = None
     includes: list[tuple[SourceLoc, str]] = Field(default_factory=list)
     children: list[ScopeItem] = Field(default_factory=list)
     used_udps: set[str] = Field(default_factory=set)
@@ -223,4 +224,5 @@ class MapIR(BaseModel):
     loc: SourceLoc
     name: str
     desc: str = ""
+    endian: Literal["bigendian", "littleendian"] | None = None
     entries: list[MapEntry] = Field(default_factory=list)
