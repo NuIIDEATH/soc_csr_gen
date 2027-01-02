@@ -14,48 +14,13 @@
   <a href="examples/output/soc/html/index.html"><img src="https://img.shields.io/badge/Offline%20HTML-Trace%20Workbench-059669?style=flat-square" alt="Offline HTML and Trace Workbench"></a>
 </p>
 
-<p align="center">
-  <a href="docs/user-guide.md"><strong>User Guide</strong></a> ·
-  <a href="docs/user-guide.zh-CN.md"><strong>用户手册</strong></a> ·
-  <a href="docs/developer-guide.md">Developer Guide</a> ·
-  <a href="docs/developer-guide.zh-CN.md">开发文档</a> ·
-  <a href="examples/README.md">Examples</a> ·
-  <a href="llms.txt"><code>llms.txt</code></a>
-</p>
+`csr_gen` compiles zero-VBA Excel register block and SoC address-map spreadsheets (plus mounted RDL, IP-XACT, and UVM RAL inputs) through **SystemRDL 2.0** and **PeakRDL** into SystemVerilog CSR RTL and packages, UVM RAL, C headers, IP-XACT, SoC address summaries, and single-file offline HTML datasheets with a docked Trace Workbench.
+
+<p align="center"><a href="#quick-start">Quick Start</a> · <a href="#soc-development-tools">SoC Development Tools</a> · <a href="#documentation">Documentation</a></p>
 
 ---
 
-`csr_gen` turns clean, zero-VBA Excel register specifications into **SystemRDL 2.0** and compiles them through the **PeakRDL** ecosystem into SystemVerilog RTL, UVM RAL, C headers, IP-XACT, SoC address maps, and a **single-file offline HTML datasheet with a docked Trace Workbench**.
-
-## See It in Action
-
-### Interactive Register Datasheet & Bit Layout
-
-Double-click `html/index.html` to browse and search offline with zero external dependencies. Click any field bar to locate its row, flip individual bits to inspect live diffs against reset, and copy ready-to-run `C RMW`, `devmem`, `mw.l`, or `mwr` snippets.
-
-<p align="center">
-  <img src="./docs/images/html_register_bitmap.png" width="100%" alt="Interactive offline HTML register datasheet showing 32-bit bit layout, live diff chips, inline field descriptions, and C RMW snippet copy">
-</p>
-
-### Docked 3-Pane Offline Trace Workbench
-
-Click **Trace** in the top-right breadcrumb bar (or press `T`), or drop any `.log` / `.txt` / `.csv` file anywhere on the page. Replay bus logs with HW semantics (`W1C`, `W1P`, `RW1`, `RC`, `RO`, Shadow buffers), select `[A, B]` ranges by clicking, `Shift+Click`, or dragging the `#` gutter / 10px scrubber, and trace every field change back to its exact log line.
-
-<p align="center">
-  <img src="./docs/images/html_trace_workbench.png" width="100%" alt="3-pane docked offline Trace Workbench showing sidebar heat badges, register bit diff with field blame pill, and [A, B] range timeline with diagnostics">
-</p>
-
-### SoC Address Map with Live Trace Overlay
-
-Recursive `Map` sheets aggregate child Maps, Block `.xlsx` specs, handwritten `.rdl`, IP-XACT `.xml`, and UVM RAL (`.sv`/`.svh`/`.f`). During a Trace session, address map pages show live `Value (A → B)` and `W/R` rollups per subsystem.
-
-<p align="center">
-  <img src="./docs/images/html_soc_addrmap.png" width="100%" alt="SoC top-level offline HTML address map with live Value (A to B) and W/R container rollups alongside the docked Trace Workbench">
-</p>
-
----
-
-## Install & First Run
+## Quick Start
 
 Requires Python `3.10+` (`3.12` recommended).
 
@@ -65,9 +30,28 @@ cd soc_csr_gen
 uv venv --python 3.12 .venv
 uv pip install -e ".[dev]"
 . .venv/bin/activate
+
+# Lint and compile a single register block
+csr_gen lint examples/inputs/access_demo.xlsx --strict
+csr_gen gen examples/inputs/access_demo.xlsx -o out/access_demo --strict
 ```
 
-### Common Workflows (Block, SoC, Reverse & Diff)
+Expected output:
+
+```text
+PASS: examples/inputs/access_demo.xlsx (0 warnings)
+OK: access_demo (19 regs, span 0x4C) -> out/access_demo
+  - out/access_demo/spec/access_demo.xlsx
+  - out/access_demo/rdl/access_demo.rdl
+  - out/access_demo/rtl/access_demo.sv
+  - out/access_demo/html/index.html
+  - out/access_demo/cheader/access_demo.h
+  - out/access_demo/uvm/access_demo_ral.sv
+```
+
+`out/access_demo/rtl/` also emits `access_demo_pkg.sv` (hwif struct definitions for RTL integration) and `access_demo_hwif.rpt`.
+
+### Common Workflows
 
 ```bash
 # 1. Create pre-formatted zero-VBA Excel templates
@@ -78,7 +62,7 @@ csr_gen init soc_top.xlsx --type map --with-examples
 csr_gen lint demo_isp.xlsx --strict
 csr_gen lint soc_top.xlsx --strict --diag-format json -D EXTRA=1
 
-# 3. Compile single IP Block (RTL, UVM RAL, C header, IP-XACT, offline HTML)
+# 3. Compile single IP Block (RTL + package, UVM RAL, C header, IP-XACT, offline HTML)
 csr_gen gen demo_isp.xlsx -o out/demo_isp --targets all
 
 # 4. Compile recursive SoC Map (HTML, address summary, RDL manifest, C, UVM)
@@ -90,17 +74,17 @@ csr_gen diff old_ip.rdl new_ip.xlsx --format md --fail-on-breaking
 csr_gen textconv demo_isp.xlsx
 ```
 
-Or run the full checked-in SoC example suite (`vision`, `access_demo`, `channels`, `soc`) right away:
+To build the full checked-in SoC example suite (`vision`, `access_demo`, `channels`, and `soc`):
 
 ```bash
 ./examples/run.sh
 ```
 
-Then open `examples/build/soc/html/index.html` (or the checked-in [SoC offline HTML](examples/output/soc/html/index.html)) directly in a browser. See the [Examples Guide](examples/README.md) for a full walkthrough.
+Then open `examples/build/soc/html/index.html` (or the checked-in [SoC offline HTML](examples/output/soc/html/index.html)) directly in a browser. See the [Examples Guide](examples/README.md) for a walkthrough.
 
 ---
 
-## Architecture & Pipeline
+## How It Works
 
 <p align="center">
   <picture>
@@ -112,68 +96,56 @@ Then open `examples/build/soc/html/index.html` (or the checked-in [SoC offline H
 
 ```text
 Excel (.xlsx) ──► Loader ──► Parser ──► Expander ──► Validator ──► Emitter (.rdl + SourceMap) ──► PeakRDL Backends
-                                                                                                    ├── rtl (SV + hwif.rpt)
-                                                                                                    ├── html (offline + Workbench)
+                                                                                                    ├── rtl (<mod>.sv, <mod>_pkg.sv, hwif.rpt)
+                                                                                                    ├── html (offline + Trace Workbench)
                                                                                                     ├── cheader (.h)
                                                                                                     ├── uvm (_ral.sv)
                                                                                                     ├── ipxact (.xml)
                                                                                                     └── summary (.md / .csv)
 ```
 
-### Zero-VBA Dual-Sheet Excel Authoring
+`csr_gen` separates single-IP register authoring from SoC address-space integration while sharing one SystemRDL 2.0 compilation core:
 
-Every template generated by `csr_gen init` includes hidden dropdown validation, `@` text formatting (so `7:0` never turns into a timestamp), 5-layer conditional formatting, live `OVERVIEW` counters, `LEGEND` badges, column-header-only hover comments, and a built-in English `Guide` tab.
+- **Register blocks (`@type: block`)**: Define registers, fields, 20 built-in access policies, `INTR` groups, shadow buffering, `REGFILE`, `MEM`, `SIGNAL`, `ENUM`, and `BIND`. Compiled into `.rdl`, SystemVerilog CSR RTL (`<mod>.sv`) and interface package (`<mod>_pkg.sv`) ready for top-level integration, `hwif.rpt`, UVM RAL, C headers, IP-XACT, and offline HTML.
+- **Address maps (`@type: map`)**: Recursively mount child Maps, Block `.xlsx` specs, handwritten `.rdl`, IP-XACT `.xml`, and UVM RAL (`.sv`/`.svh`/`.f` via `pyslang`), checking cycles, overlaps, and window overflows before emitting SoC RDL trees, address summaries (`.md`/`.csv`), C headers, UVM RAL, and offline HTML.
 
-**Block Sheet (`@type: block`)** — single-IP registers, 20 built-in access policies, `INTR` groups, shadow buffering, `REGFILE`, `MEM`, `SIGNAL`, `ENUM`, `BIND`:
+### Dual-Sheet Zero-VBA Excel Authoring
+
+Templates from `csr_gen init` use pure OOXML (no macros): hidden dropdown lists, `@` text formatting (so `[7:0]` never turns into a timestamp), context-aware cell masking with `warning` validation, 5-layer conditional formatting, live `OVERVIEW` counters, `LEGEND` badges, column-header hover notes, and an English `Guide` tab.
+
+**Block Sheet (`@type: block`)**
 
 <p align="center">
   <img src="./docs/images/excel_block_sheet.png" width="100%" alt="vision.xlsx Block sheet showing metadata header, OVERVIEW counters, LEGEND, and color-coded SIGNAL, REG, INTR, EXT_REG, RSVD, MEM, and BIND rows">
 </p>
 
-**Map Sheet (`@type: map`)** — subsystem & SoC integration mounting `XLSX`, `RDL`, `IPXACT`, and `RAL` (`pyslang` AST) with automatic cycle, overlap, and window-overflow checks:
+**Map Sheet (`@type: map`)**
 
 <p align="center">
   <img src="./docs/images/excel_map_sheet.png" width="100%" alt="soc.xlsx Map sheet showing metadata header, summary counters, and SUBMAP, RSVD, and MEM window definitions">
 </p>
 
----
+### Offline HTML Datasheet & Trace Workbench
 
-## Core Capabilities
+Double-click `html/index.html` to browse and search offline (`file://`-safe, native MathML for `$...$`). Click any field bar on a register page to jump to its row, toggle bits to inspect live diffs against reset, and copy `C RMW`, `devmem`, `mw.l`, or `mwr` snippets.
 
-- **Offline HTML & Trace Workbench** — Self-contained single-file `index.html` (`file://`-safe, native MathML for `$...$`). Persistent `csrTraceSession` across page navigation (`Follow` / `Pin`), sidebar filters (`All` / `Chg` / `Tch` / `!`), sparse-tree fallback above 2,048 nodes, `Accum` vs `Isolate` range replay, Shadow `Active` / `Pending` preview, Static Dump decoder, and pruned replay script export (`writel` / `devmem` / `mw.l`).
-- **Semantic ABI Diff (`csr_gen diff`)** — Compare any `.xlsx` (Block or Map) and `.rdl` pair. Use `--fail-on-breaking` in CI to catch removed nodes/fields, shifted offsets/bits, or changed access/reset/enum/`sticky`/`external` policies (exit code `1`). Supports `--top-old`/`--top-new`, `-I`, and `--format text|md|json`.
-- **Readable Excel Git Diffs (`csr_gen textconv`)** — Render deterministic plain-text snapshots for `git diff` / `git log -p`:
+<p align="center">
+  <img src="./docs/images/html_register_bitmap.png" width="100%" alt="Interactive offline HTML register datasheet showing 32-bit bit layout, live diff chips, inline field descriptions, and C RMW snippet copy">
+</p>
 
-```ini
-# .gitattributes
-*.xlsx diff=csr
-```
+Click **Trace** in the top-right breadcrumb bar (or press `T`), or drop any `.log` / `.txt` / `.csv` file onto the page to open the docked 3-pane Trace Workbench. It replays bus logs with hardware semantics (`W1C`, `W1P`, `RW1`, `RC`, `RO`, Shadow `Active` / `Pending`), keeps a persistent `csrTraceSession` across pages (`Follow` / `Pin`), supports `[A, B]` range replay (`Accum` vs `Isolate`), decodes static register dumps, and exports pruned replay scripts (`writel` / `devmem` / `mw.l`).
 
-```bash
-git config diff.csr.textconv "csr_gen textconv"
-```
+<p align="center">
+  <img src="./docs/images/html_trace_workbench.png" width="100%" alt="3-pane docked offline Trace Workbench showing sidebar heat badges, register bit diff with field blame pill, and [A, B] range timeline with diagnostics">
+</p>
 
-- **Reverse RDL-to-Excel (`csr_gen from-rdl`)** — Convert existing `.rdl` specs back into styled Block or Map `.xlsx` workbooks (`csr_gen from-rdl ip.rdl -o ip.xlsx --force`) and verify zero ABI drift with `csr_gen diff`.
-- **Strict Mode & Atomic Publishing** — `--strict` blocks publishing on warnings; outputs are staged and swapped atomically with rollback and `.csr_gen_manifest.json` stale-file cleanup.
+On recursive SoC address-map pages, an active Trace session overlays live `Value (A → B)` and `W/R` rollups per subsystem:
 
----
+<p align="center">
+  <img src="./docs/images/html_soc_addrmap.png" width="100%" alt="SoC top-level offline HTML address map with live Value (A to B) and W/R container rollups alongside the docked Trace Workbench">
+</p>
 
-## CLI Quick Reference
-
-| Command | What It Does | Common Usage |
-| :--- | :--- | :--- |
-| `init` | Create styled Block or Map `.xlsx` template | `csr_gen init ip.xlsx --type block --with-examples` |
-| `lint` | Static validation (auto-detects Block / Map) | `csr_gen lint ip.xlsx --strict --diag-format json` |
-| `gen` | Generate single-block RTL, HTML, C, UVM, IP-XACT | `csr_gen gen ip.xlsx -o out/ip --targets all` |
-| `doc` | Recursive SoC/subsystem HTML, summary & RDL tree | `csr_gen doc soc.xlsx -o out/soc --targets html,summary,rdl` |
-| `from-rdl` | Reverse-convert `.rdl` to styled `.xlsx` | `csr_gen from-rdl ip.rdl -o ip.xlsx --force` |
-| `diff` | Semantic ABI diff across `.xlsx` and `.rdl` | `csr_gen diff old.rdl new.xlsx --format md --fail-on-breaking` |
-| `textconv` | Deterministic plain-text Excel renderer for Git | `csr_gen textconv ip.xlsx` |
-| `ref` | Print all 20 Access policies, INTR edges & `@cpuif` values | `csr_gen ref` |
-
-### Trace Workbench Shortcuts
-
-| Action | Behavior |
+| Trace Shortcut | Behavior |
 | :--- | :--- |
 | `T` / **Trace** button | Toggle docked workbench (right dock by default, one-click bottom dock) |
 | `Click` row / `↑` `↓` | Move cursor `B` (keeps `A` when `idx >= A`; clears `A` when `idx < A`) |
@@ -182,14 +154,28 @@ git config diff.csr.textconv "csr_gen textconv"
 | Drag `#` gutter / 10px scrubber | Drag-select `[A, B]` range (filter-aware with virtual-scroll auto-scroll) |
 | **Range** `A → B` inputs | Jump by raw log line number; `×` clears `A` |
 
----
+### Core Capabilities, CLI & CI
 
-## CI Integration
+- **Semantic ABI Diff (`csr_gen diff`)** — Compare any `.xlsx` (Block or Map) and `.rdl` pair with `--fail-on-breaking` (exit code `1` on removed nodes/fields, shifted offsets/bits, or changed access/reset/enum/`sticky`/`external` policies). Supports `--top-old`/`--top-new`, `-I`, and `--format text|md|json`.
+- **Reverse RDL-to-Excel (`csr_gen from-rdl`)** — Convert existing `.rdl` files back into styled Block or Map `.xlsx` workbooks and verify ABI parity with `csr_gen diff`.
+- **Readable Excel Git Diffs (`csr_gen textconv`)** — Deterministic plain-text renderer for Git (`*.xlsx diff=csr` in `.gitattributes`, `git config diff.csr.textconv "csr_gen textconv"`).
+- **Strict Mode & Atomic Publishing** — `--strict` blocks publishing on warnings; outputs stage and swap atomically with rollback and `.csr_gen_manifest.json` stale-file cleanup.
+
+| Command | What It Does | Common Usage |
+| :--- | :--- | :--- |
+| `init` | Create styled Block or Map `.xlsx` template | `csr_gen init ip.xlsx --type block --with-examples` |
+| `lint` | Static validation (auto-detects Block / Map) | `csr_gen lint ip.xlsx --strict --diag-format json` |
+| `gen` | Generate single-block RTL, package, HTML, C, UVM, IP-XACT | `csr_gen gen ip.xlsx -o out/ip --targets all` |
+| `doc` | Recursive SoC/subsystem HTML, summary & RDL tree | `csr_gen doc soc.xlsx -o out/soc --targets html,summary,rdl` |
+| `from-rdl` | Reverse-convert `.rdl` to styled `.xlsx` | `csr_gen from-rdl ip.rdl -o ip.xlsx --force` |
+| `diff` | Semantic ABI diff across `.xlsx` and `.rdl` | `csr_gen diff old.rdl new.xlsx --format md --fail-on-breaking` |
+| `textconv` | Deterministic plain-text Excel renderer for Git | `csr_gen textconv ip.xlsx` |
+| `ref` | Print all 20 Access policies, INTR edges & `@cpuif` values | `csr_gen ref` |
 
 ```yaml
+# Example CI checks
 - name: Lint CSR spreadsheets
-  run: |
-    .venv/bin/csr_gen lint hw/isp_awb.xlsx --strict --diag-format json
+  run: .venv/bin/csr_gen lint hw/isp_awb.xlsx --strict --diag-format json
 
 - name: Guard against ABI-breaking register changes
   run: |
@@ -197,9 +183,15 @@ git config diff.csr.textconv "csr_gen textconv"
     .venv/bin/csr_gen diff /tmp/isp_awb_old.rdl hw/isp_awb.xlsx --format md --fail-on-breaking
 ```
 
----
+### Limitations & Scope
 
-## Reference & Recipes
+- **Formula caching**: Spreadsheets using Excel formulas must be saved with cached evaluated values; uncached formula cells fail with `E005_UNCACHED_FORMULA`.
+- **PeakRDL IP-XACT mixed addrmaps**: Exporting IP-XACT on an `addrmap` mixing `reg` and `mem` drops `mem` nodes (`W_IPXACT_MEM_DROPPED`).
+- **Reverse `from-rdl` boundaries**: Dynamic property bindings inside register arrays (`W006_ARRAY_BIND_SKIPPED`) and mixed top-level `reg`/`addrmap` containers (`W008_*`) cannot round-trip verbatim into a flat sheet and emit warnings.
+- **UVM RAL import**: Mounting `.sv`/`.f` RAL files requires `pyslang` (`E501_PYSLANG_MISSING`); dynamic procedural branches or unsupported RAL calls are flagged with `W503_RAL_DYNAMIC_BRANCH`.
+- **Integration boundary**: `INTR` `stat` register logic is emitted as copy-ready RTL assignment hints rather than wired internally; `csr_gen` generates CSR regblocks and address views only, not bus fabrics, timing SDC, or UPF files.
+
+### Reference & Recipes
 
 <details>
 <summary><strong>Cookbook (6 common hardware patterns)</strong></summary>
@@ -216,7 +208,7 @@ git config diff.csr.textconv "csr_gen textconv"
 <details>
 <summary><strong>Full Diagnostics Reference & CLI Exit Codes</strong></summary>
 
-### CLI Exit Codes
+#### CLI Exit Codes
 
 | Code | Meaning |
 | :---: | :--- |
@@ -225,7 +217,7 @@ git config diff.csr.textconv "csr_gen textconv"
 | `2` | PeakRDL compilation or backend export error (also spreadsheet/compile failure during `diff`) |
 | `3` | CLI argument, file I/O, or environment error (e.g. missing `pyslang`) |
 
-### Diagnostic Codes
+#### Diagnostic Codes
 
 | Code | Level | Description |
 | :--- | :---: | :--- |
@@ -279,6 +271,21 @@ git config diff.csr.textconv "csr_gen textconv"
 | `W_IPXACT_MEM_DROPPED` | WARN | IP-XACT export dropped `mem` nodes inside a mixed `reg` + `mem` `addrmap` |
 
 </details>
+
+---
+
+## SoC Development Tools
+
+In a typical subsystem build, `soc_crg` directly depends on `csr_gen` to compile its CRG register block, while `pinmux_gen gen --run-csr` optionally runs `csr_gen from-rdl` to convert the emitted SystemRDL to `.xlsx` and then runs `csr_gen gen` on that `.xlsx`. The resulting `<mod>.sv` and `<mod>_pkg.sv` regblocks plug into `MICA` alongside CRG and pinmux RTL, while CRG and pinmux constraint manifests feed `soc_sdc` and `soc_upf` separately.
+
+| Tool | Use it for | How it fits here |
+| :--- | :--- | :--- |
+| **`csr_gen`** (this project) | Register RTL and software headers | Compiles Excel block and SoC map specs into SystemRDL, PeakRDL RTL/packages, C/UVM views, and offline HTML. |
+| [`soc_crg`](https://github.com/NuIIDEATH/soc_crg) | Clock and reset generation | Depends directly on `csr_gen` to compile its CRG register block; mount the CRG block in a SoC map. |
+| [`pinmux_gen`](https://github.com/NuIIDEATH/pinmux) | Pad multiplexing and I/O controls | Add `--run-csr` to compile the emitted SystemRDL with `csr_gen`. |
+| [`MICA`](https://github.com/NuIIDEATH/MICA) | RTL integration and wrappers | Integrates `csr_gen`'s generated `<mod>.sv` and `<mod>_pkg.sv` regblocks into subsystem or SoC top-level RTL. |
+| [`soc_sdc`](https://github.com/NuIIDEATH/sdc_gen) | Timing constraints (SDC) | Generates timing constraints separately from CRG and pinmux manifests to close timing on CSR bus interfaces. |
+| [`soc_upf`](https://github.com/NuIIDEATH/upf_gen) | Power intent (UPF) | Defines power domains, isolation, and retention separately when generated CSR blocks sit in switchable domains. |
 
 ---
 
